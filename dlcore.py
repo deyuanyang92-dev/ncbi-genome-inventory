@@ -391,8 +391,23 @@ def record_reasons(r, F):
     return reasons, notes
 
 
-def _excluded(r, ex_full, ex_base):
-    for a in (r["accession"], r["paired"]):
+def pair_links(records):
+    """{accession: set of exact-version twins}, built in both directions: a report's paired_accession is not
+    always mirrored (live: GCF_000326865.1 -> GCA_000326865.1, but GCA_000326865.1 -> GCF_000326865.2)."""
+    links = {}
+    for r in records:
+        if r["paired"]:
+            links.setdefault(r["accession"], set()).add(r["paired"])
+            links.setdefault(r["paired"], set()).add(r["accession"])
+    return links
+
+
+def _twins(r, links):
+    return sorted(links.get(r["accession"], ())) if links is not None else ([r["paired"]] if r["paired"] else [])
+
+
+def _excluded(r, ex_full, ex_base, links=None):
+    for a in [r["accession"]] + _twins(r, links):
         if a and (a in ex_full or split_acc(a)[1] in ex_base):
             return a
     return None
@@ -432,11 +447,12 @@ def select(records, F):
                                "reasons": reasons, "notes": notes, "rank": ""}
         if not reasons:
             alive.append(r)
+    links = pair_links(records)
     ex_full = {a for a in F.exclude_accessions if split_acc(a)[2] is not None}
     ex_base = {split_acc(a)[1] for a in F.exclude_accessions if split_acc(a)[2] is None}
     keep = []
     for r in alive:
-        hit = _excluded(r, ex_full, ex_base)
+        hit = _excluded(r, ex_full, ex_base, links)
         if hit:
             dec[r["accession"]].update(decision="filtered", stage="exclude", reasons=[f"exclude_list:{hit}"])
         else:
@@ -447,14 +463,15 @@ def select(records, F):
         by_acc = {r["accession"]: r for r in alive}
         keep = []
         for r in alive:
-            twin = by_acc.get(r["paired"])
-            if twin is not None and r["prefix"] != want and twin["prefix"] == want:
+            twins = _twins(r, links)
+            pref = [by_acc[t] for t in twins if t in by_acc and by_acc[t]["prefix"] == want]
+            if pref and r["prefix"] != want:
                 dec[r["accession"]].update(decision="filtered", stage="pair",
                                            reasons=[f"pair:{'refseq' if want == 'GCF' else 'genbank'}_preferred"
-                                                    f"({twin['accession']})"])
+                                                    f"({pref[0]['accession']})"])
             else:
-                if r["paired"] and twin is None and r["prefix"] != want:
-                    dec[r["accession"]]["notes"].append(f"twin_{r['paired']}_not_eligible")
+                if twins and not any(t in by_acc for t in twins) and r["prefix"] != want:
+                    dec[r["accession"]]["notes"].append(f"twin_{r['paired'] or twins[0]}_not_eligible")
                 keep.append(r)
         alive = keep
     # ranks within species (after pairing so a GCA/GCF twin does not take two places)
