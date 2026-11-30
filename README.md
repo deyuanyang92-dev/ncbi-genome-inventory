@@ -19,6 +19,7 @@ names in WoRMS, and merge everything in Excel. All examples below are real outpu
 - [Quick start](#quick-start)
 - [Usage](#usage) — command line, web interface, updating
 - [What each feature gives you (Annelida examples)](#what-each-feature-gives-you-annelida-examples)
+- [Download genomes (genome_download.py)](#download-genomes-genome_downloadpy)
 - [Output files](#output-files)
 - [How it works](#how-it-works)
 - [Limitations](#limitations)
@@ -272,6 +273,75 @@ Entrez, GoaT's 250 all included). Examples from the **QC** sheet:
 After `--update`, the **Changes** sheet has rows such as `new assembly`, `no longer listed`, or
 `field changed | Assembly Level | Scaffold → Chromosome`; when nothing changed it says so.
 
+## Download genomes (genome_download.py)
+
+genome_download.py selects assemblies with explicit filters, downloads the files from NCBI Datasets, verifies every
+file against NCBI's md5, and keeps a manifest so a rerun fetches only what is new or updated. It replaces
+script_lib/07_下载/ncbi_datasets_v9.3.py; the old options (-i, --mode, --include, --max_tasks, -kfs, --auto_retry, ...)
+still work. Standard library only. Design and exact filter semantics: [docs/DOWNLOAD_DESIGN.md](docs/DOWNLOAD_DESIGN.md);
+errors met so far: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+
+```bash
+# preview: best chromosome-level assembly of each Siboglinidae species, why every other one was left out
+python3 genome_download.py -t Siboglinidae -o sib --best-per-species --assembly-level chromosome,complete --dry-run
+# download genome + GFF3 + protein, gzipped, one folder per format, files named Genus_species_ACC
+python3 genome_download.py -t Siboglinidae -o sib --best-per-species --include genome,gff3,protein --gzip \
+    --layout by-format --rename species
+# from the inventory: HiFi + Hi-C assemblies, with their same-sample mitogenome
+python3 genome_download.py --inventory Annelida_assemblies.tsv --require-data HiFi,Hi-C --mito fasta,gb -o hifi
+# an accession list (old v9.3 usage still works)
+python3 genome_download.py -i accessions.txt -o out --mode all --include genome,gbff,gff3
+```
+
+- **Inputs:** -t taxon name or taxid (with descendants), -i accession file / --accessions, --inventory TSV of this repo.
+- **Filters:** --source refseq|genbank|all|prefer-refseq|prefer-genbank (GCA/GCF twins deduplicated),
+  --versions latest|all, --assembly-level, --refseq-category, --exclude-atypical / -mag / -contaminated / -alternate /
+  -mito-only / -ani-failed, --released-after/-before, --min-size/--max-size, --max-contigs, --min-contig-n50,
+  --min-scaffold-n50, --min-busco, --min-checkm-completeness, --max-checkm-contamination, --if-missing drop|keep,
+  --annotated yes|no, --species / --exclude-species (comma or @file, --fuzzy-names), --taxids / --exclude-taxids,
+  --exclude-accessions, --best-per-species, --max-per-species, --max-per-genus; with --inventory: --require-data,
+  --same-sample-mito, --where "COL>=N".
+- **Files:** --include genome,gff3,gtf,gbff,rna,cds,protein,seq-report,summary; --gzip; --layout flat|by-assembly|by-format;
+  --rename accession|species|legacy; --dehydrated (dehydrated package + rehydration); --mito fasta,gb.
+- **Every run writes** filter_reasons.tsv (every assembly: selected or the reasons it was filtered, rank in its species),
+  selection.tsv, assemblies_selected.tsv (same columns as the inventory table), update_report.tsv (new / updated /
+  incomplete / unchanged / superseded / replaced / suppressed_or_withdrawn / no_longer_selected), manifest.json/.tsv
+  (accession, version, time, files, md5) and run_summary.json.
+- **Updates:** rerun the same command. Old versions are recorded as superseded and their files kept
+  (--on-superseded move puts them in _superseded/); nothing is deleted.
+- **Reliability:** per-assembly retries with backoff, --threads, resumable (verified zips are reused, rehydration skips
+  files whose md5 matches), NCBI_API_KEY / --api-key, exit codes 0 ok / 1 some failed or not found / 2 usage /
+  3 NCBI metadata error / 4 direct check failed. Snakemake: [examples/Snakefile](examples/Snakefile).
+- **Direct connection:** downloads never use proxy variables (no fallback); --allow-proxy is the only way to use one.
+  To prove it, wrap the run in `direct-download run --log-dir LOG -- python3 genome_download.py ...`.
+
+### Comparison
+
+From each tool's documentation (ncbi-genome-download README, genome_updater README, datasets 18.x --help); only
+genome_download.py was run here. "?" = not verified, check before citing.
+
+| | genome_download.py | ncbi-genome-download | genome_updater | datasets CLI |
+|---|---|---|---|---|
+| metadata source | Datasets v2 API | FTP assembly_summary | FTP assembly_summary | Datasets v2 API |
+| taxon with descendants | yes | no, exact taxids (?) | yes | yes |
+| RefSeq + GenBank, twin dedup | yes (prefer-refseq/genbank) | one section per run (?) | both, no dedup (?) | --assembly-source all, no dedup |
+| level, RefSeq category, latest version | yes | level, category; latest only (?) | yes | yes |
+| atypical / MAG exclusion | yes, + contaminated, ANI failed | no (?) | via custom filter (?) | yes |
+| release-date range | yes | no (?) | yes | yes |
+| size, contigs, N50 thresholds | yes | no | via custom filter (?) | no |
+| BUSCO / CheckM thresholds | yes, missing values explicit | no | no (?) | no |
+| annotated yes/no | yes | no | no (?) | --annotated (yes only) |
+| species/taxid include + exclude lists | yes | include (genera, taxids) | include (?) | include |
+| best N per species / genus | yes, documented rank key | no | top N per taxon (?) | no |
+| HiFi / Hi-C / same-sample mitogenome | yes (inventory) | no | no | no |
+| reasons table for every record | yes | no | no | no |
+| formats | genome gff3 gtf gbff rna cds protein seq-report summary (+ mitogenome) | many FTP files incl. rm, wgs, assembly stats | any FTP file suffix | genome gff3 gtf gbff rna cds protein seq-report |
+| md5 check | every file, before it is placed | yes (md5checksums.txt) | yes, optional (?) | md5sum.txt provided (?) |
+| incremental update + report | yes, manifest + update_report | skips existing files (?) | yes, added/removed report | no |
+| dehydrated bulk download | yes | no | no | yes |
+| GTDB taxonomy | no | no | yes | no |
+| dependencies | Python ≥ 3.8 stdlib | Python + pip packages | bash, wget/curl, awk | Go binary |
+
 ## Output files
 
 `<out>/<Taxon>_genome_inventory_<YYYYMMDD>.xlsx` plus the same tables as `.tsv`:
@@ -341,7 +411,7 @@ with the assembly's BioSample > record with the BioSample of linked raw data > s
 ## Testing
 
 ```bash
-python3 -m pytest -q tests        # offline, uses trimmed real NCBI responses
+python3 -m pytest -q tests        # offline, uses trimmed real NCBI responses (inventory and download)
 ```
 
 ## Acknowledgements

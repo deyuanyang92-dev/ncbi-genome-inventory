@@ -1,0 +1,25 @@
+# Minimal Snakemake use of genome_download.py.
+# Run:  snakemake -s examples/Snakefile -c 1 --config taxa=Siboglinidae out=genomes
+# Each taxon is one rule run; manifest.json is the declared output, so a rerun of the rule (snakemake -R download)
+# fetches only new or updated assemblies. Exit code 1 (some assemblies failed) fails the job; rerunning resumes.
+import os
+
+REPO = os.path.dirname(os.path.abspath(workflow.snakefile)) + "/.."
+TAXA = config.get("taxa", "Siboglinidae").split(",")
+OUT = config.get("out", "genomes")
+OPTS = config.get("opts", "--best-per-species --exclude-atypical --include genome,gff3,protein --gzip")
+
+rule all:
+    input: expand(OUT + "/{taxon}/manifest.json", taxon=TAXA)
+
+rule plan:              # selection only; inspect filter_reasons.tsv before downloading
+    output: OUT + "/{taxon}/plan/selection.tsv"
+    params: o=lambda w: f"{OUT}/{w.taxon}/plan"
+    shell: "python3 {REPO}/genome_download.py -t {wildcards.taxon:q} -o {params.o:q} {OPTS} --dry-run"
+
+rule download:
+    input: rules.plan.output
+    output: OUT + "/{taxon}/manifest.json"
+    params: o=lambda w: f"{OUT}/{w.taxon}"
+    threads: 3
+    shell: "python3 {REPO}/genome_download.py -t {wildcards.taxon:q} -o {params.o:q} {OPTS} --threads {threads}"

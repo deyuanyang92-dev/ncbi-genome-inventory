@@ -15,6 +15,7 @@
 - [快速上手](#快速上手)
 - [使用方法](#使用方法)：命令行、网页版、更新
 - [每个功能能得到什么（环节动物实例）](#每个功能能得到什么环节动物实例)
+- [下载基因组（genome_download.py）](#下载基因组genome_downloadpy)
 - [输出文件](#输出文件)
 - [工作原理](#工作原理)
 - [局限](#局限)
@@ -239,6 +240,71 @@ NCBI Datasets、Entrez `assembly`、GoaT 三个来源的组装名单互相核对
 ### 8. 变更报告
 
 `--update` 之后，**Changes** 表会出现 `new assembly`（新增组装）、`no longer listed`（不再列出）、`field changed | Assembly Level | Scaffold → Chromosome`（字段变化）这类记录；没有变化时会注明。
+
+## 下载基因组（genome_download.py）
+
+genome_download.py 按明确的过滤条件挑选组装，从 NCBI Datasets 下载文件，逐个用 NCBI 的 md5 校验，并维护 manifest，
+重跑时只下新增或更新的版本。它取代 script_lib/07_下载/ncbi_datasets_v9.3.py，旧参数（-i、--mode、--include、--max_tasks、
+-kfs、--auto_retry 等）照样可用。只用标准库。设计和过滤语义见 [docs/DOWNLOAD_DESIGN.md](docs/DOWNLOAD_DESIGN.md)，
+遇到过的错误见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
+
+```bash
+# 预览：西伯达虫科每个物种最好的染色体级组装，其余组装为什么被排除
+python3 genome_download.py -t Siboglinidae -o sib --best-per-species --assembly-level chromosome,complete --dry-run
+# 下载基因组 + GFF3 + 蛋白，gzip 压缩，按格式分目录，文件名为 属_种_登录号
+python3 genome_download.py -t Siboglinidae -o sib --best-per-species --include genome,gff3,protein --gzip \
+    --layout by-format --rename species
+# 从盘点表：有 HiFi 和 Hi-C 的组装，连同同一样品的线粒体基因组
+python3 genome_download.py --inventory Annelida_assemblies.tsv --require-data HiFi,Hi-C --mito fasta,gb -o hifi
+# 登录号清单（v9.3 旧用法仍可用）
+python3 genome_download.py -i accessions.txt -o out --mode all --include genome,gbff,gff3
+```
+
+- **输入：** -t 类群名或 taxid（含下级类群）；-i 登录号文件或 --accessions；--inventory 本仓库的盘点表。
+- **过滤：** --source refseq|genbank|all|prefer-refseq|prefer-genbank（GCA/GCF 配对去重）、--versions latest|all、
+  --assembly-level、--refseq-category、--exclude-atypical / -mag / -contaminated / -alternate / -mito-only / -ani-failed、
+  --released-after/-before、--min-size/--max-size、--max-contigs、--min-contig-n50、--min-scaffold-n50、--min-busco、
+  --min-checkm-completeness、--max-checkm-contamination、--if-missing drop|keep（缺值处理）、--annotated yes|no、
+  --species / --exclude-species（逗号或 @文件，--fuzzy-names）、--taxids / --exclude-taxids、--exclude-accessions、
+  --best-per-species、--max-per-species、--max-per-genus；配合 --inventory：--require-data、--same-sample-mito、--where "列>=值"。
+- **文件：** --include genome,gff3,gtf,gbff,rna,cds,protein,seq-report,summary；--gzip；--layout flat|by-assembly|by-format；
+  --rename accession|species|legacy；--dehydrated（脱水包 + 补水）；--mito fasta,gb。
+- **每次运行都写出** filter_reasons.tsv（每个组装：入选，或被过滤的全部原因，以及在本物种内的排名）、selection.tsv、
+  assemblies_selected.tsv（与盘点表同列）、update_report.tsv（new / updated / incomplete / unchanged / superseded /
+  replaced / suppressed_or_withdrawn / no_longer_selected）、manifest.json/.tsv（登录号、版本、时间、文件、md5）和 run_summary.json。
+- **更新：** 原命令重跑即可。旧版本记为 superseded，文件保留（--on-superseded move 则移到 _superseded/），从不删除。
+- **可靠性：** 每个组装带退避重试；--threads 并行；可续传（校验过的 zip 会复用，补水时 md5 已对的文件跳过）；
+  支持 NCBI_API_KEY / --api-key。退出码：0 成功，1 部分失败或未找到，2 参数错误，3 NCBI 元数据错误，4 直连检查失败。
+  Snakemake 示例：[examples/Snakefile](examples/Snakefile)。
+- **直连：** 下载从不使用代理变量，也不会回退到代理；只有 --allow-proxy 才会用代理。要证明走的是直连，用
+  `direct-download run --log-dir LOG -- python3 genome_download.py ...` 包一层。
+
+### 与同类工具对比
+
+依据各工具的文档（ncbi-genome-download README、genome_updater README、datasets 18.x --help）；本仓库只实际运行了
+genome_download.py。"?" 表示未核实，引用前请再确认。
+
+| | genome_download.py | ncbi-genome-download | genome_updater | datasets CLI |
+|---|---|---|---|---|
+| 元数据来源 | Datasets v2 API | FTP assembly_summary | FTP assembly_summary | Datasets v2 API |
+| 类群含下级 | 是 | 否，只匹配给定 taxid（?） | 是 | 是 |
+| RefSeq + GenBank，配对去重 | 是（prefer-refseq/genbank） | 每次一个库（?） | 两库都下，不去重（?） | --assembly-source all，不去重 |
+| 组装等级、RefSeq 类别、最新版本 | 是 | 等级、类别；只有最新（?） | 是 | 是 |
+| 排除 atypical / MAG | 是，另有污染、ANI 失败 | 否（?） | 用自定义过滤（?） | 是 |
+| 发布日期范围 | 是 | 否（?） | 是 | 是 |
+| 大小、contig 数、N50 阈值 | 是 | 否 | 用自定义过滤（?） | 否 |
+| BUSCO / CheckM 阈值 | 是，缺值显式处理 | 否 | 否（?） | 否 |
+| 有无注释 | 是 | 否 | 否（?） | --annotated（只能要有） |
+| 物种 / taxid 包含与排除名单 | 是 | 只能包含（属、taxid） | 包含（?） | 包含 |
+| 每物种 / 每属取前 N 个 | 是，排序规则写明 | 否 | 每类群前 N 个（?） | 否 |
+| HiFi / Hi-C / 同样品线粒体 | 是（盘点表） | 否 | 否 | 否 |
+| 每条记录的过滤原因表 | 是 | 否 | 否 | 否 |
+| 格式 | genome gff3 gtf gbff rna cds protein seq-report summary（+ 线粒体） | FTP 上多种文件，含 rm、wgs、assembly stats | FTP 上任意后缀 | genome gff3 gtf gbff rna cds protein seq-report |
+| md5 校验 | 每个文件，校验通过才放入 | 是（md5checksums.txt） | 是，可选（?） | 提供 md5sum.txt（?） |
+| 增量更新 + 报告 | 是，manifest + update_report | 跳过已有文件（?） | 是，新增/删除报告 | 否 |
+| 脱水包批量下载 | 是 | 否 | 否 | 是 |
+| GTDB 分类 | 否 | 否 | 是 | 否 |
+| 依赖 | Python ≥ 3.8 标准库 | Python + pip 包 | bash、wget/curl、awk | Go 二进制 |
 
 ## 输出文件
 
