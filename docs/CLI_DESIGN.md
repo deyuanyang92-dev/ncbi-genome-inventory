@@ -109,3 +109,22 @@ run_summary.json print the preset and the full expanded command line. `--preset 
 9. Hidden legacy options must still parse: a test runs every v9.3 example line and the current README examples
    with `--dry-run` and compares selection.tsv with the old version.
 10. webapp.py builds command lines: keep it on long option names.
+
+## 6. Implementation notes (2026-11-30, branch feature/cli-unify)
+
+Implemented as specified. Choices where this document was ambiguous (simplest taken):
+- `--ncbi-proxy` default is `direct` (user's rule: never fall back to a proxy silently), also for genome_inventory.py.
+  This is a behaviour change for genome_inventory.py, which used to honour http(s)_proxy implicitly; use `--ncbi-proxy env`.
+  `auto` falls back only on connection errors (not HTTP status errors) and never for file downloads.
+- Auto-inventory applies to both the positional TAXON and `-t`, and replaces the taxon input by the inventory (as
+  `--inventory` does). Inventory folder / file names use the taxon with unsafe characters replaced by `_`.
+- Default `-o` for `--inventory` alone is `<inventory stem>_genomes`; for `--accessions` alone `accessions_genomes`.
+- `--genus` is a new filter in dlcore.Filters (`genus`), exact (case-insensitive), substring with `--fuzzy-names`.
+- `-l all` = no level filter; `complete_genome` accepted; `-F` accepts the ngd / genome_updater names of section 2.
+- Short `-h` hides everything outside the 15 options by setting help to SUPPRESS; hidden aliases are separate options.
+- Presets are stored as the option lists of section 3 and turned into argparse defaults by parsing them.
+- genome_inventory.py: `--ncbi-proxy` added, `-t/--taxon` added; TAXON optional only so that `-t` can replace it.
+
+UNVERIFIED: the ncbi-genome-download (NGD) flags and format names (section 1/2 sources, `-F` name mapping) come from
+memory; ncbi-genome-download is not installed here. The READMEs therefore do not mention ngd flags (the `-F` ngd/GU name
+mapping is implemented and tested against this document only). Verify with `ncbi-genome-download -h` before documenting.
