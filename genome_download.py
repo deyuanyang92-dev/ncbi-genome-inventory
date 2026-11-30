@@ -219,16 +219,33 @@ def safe_extract(zpath, dest):
         zf.extractall(dest)
 
 
-def collect(src, rec, args, out):
+def package_lists(src, names, acc):
+    """True when the package holds this accession: a data/<acc>/ member or a line of its
+    assembly_data_report.jsonl. A package fetched for other accessions must never yield 'all formats absent'."""
+    if any(n.split("/")[-2:-1] == [acc] for n in names):
+        return True
+    for n in names:
+        if dlcore.classify_member(n) == "summary":
+            with src.open(n) as f:
+                for ln in f.read().splitlines():
+                    if ln.strip() and json.loads(ln).get("accession") == acc:
+                        return True
+    return False
+
+
+def collect(src, rec, args, out, covered=None):
     """Verify every wanted file against md5sum.txt and copy it to its final name.
     Returns (files, formats_absent). Raises RuntimeError on any md5 problem; nothing is renamed into place
-    unless all wanted files verified."""
+    unless all wanted files verified. covered: the formats the package was requested with (None = unknown);
+    a wanted format the package was not requested with is an error, never 'absent at NCBI'."""
     names = src.names()
     if "md5sum.txt" not in names:
         raise RuntimeError("package has no md5sum.txt")
     with src.open("md5sum.txt") as f:
         md5s = dlcore.parse_md5(f.read().decode("utf-8", "replace"))
     acc = rec["accession"]
+    if not package_lists(src, names, acc):
+        raise RuntimeError(f"{acc} not in package (package fetched for other accessions)")
     found = {}
     for n in names:
         fmt = dlcore.classify_member(n)
@@ -238,6 +255,9 @@ def collect(src, rec, args, out):
             continue
         found.setdefault(fmt, n)
     absent = [f for f in args.formats if f not in found]
+    uncovered = [f for f in absent if covered is not None and f in dlcore.DATASETS_INCLUDE and f not in covered]
+    if uncovered:
+        raise RuntimeError(f"package was fetched without {','.join(uncovered)}; not recording as absent at NCBI")
     staged, files = [], []
     try:
         for fmt, n in sorted(found.items()):
@@ -277,7 +297,9 @@ def collect(src, rec, args, out):
         f.pop("tmp").replace(f["final"])
         final = f.pop("final")
         f["bytes"] = final.stat().st_size
-        f["md5"] = f["ncbi_md5"] if not args.gzip else md5_file(final)
+        # md5 of the file as written: the summary is cut down to this assembly's line, so the package md5
+        # (kept in ncbi_md5) does not describe it
+        f["md5"] = f["ncbi_md5"] if not args.gzip and f["format"] != "summary" else md5_file(final)
     return files, absent
 
 
@@ -353,19 +375,63 @@ def datasets_download(args, accs, zpath, dehydrated=False):
     Path(str(zpath) + ".part").replace(zpath)
 
 
+def package_request(accs, formats):
+    """What a package was fetched for: accessions and datasets include types (summary is always present)."""
+    return {"accessions": sorted(accs), "include": sorted(f for f in formats if f in dlcore.DATASETS_INCLUDE)}
+
+
+def request_path(p):
+    return Path(str(p) + ".request.json")
+
+
+def read_request(p):
+    try:
+        return json.loads(request_path(p).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_request(p, req):
+    rp = request_path(p)
+    tmp = Path(str(rp) + ".tmp")
+    tmp.write_text(json.dumps(req), encoding="utf-8")
+    tmp.replace(rp)
+
+
+def request_covers(req, accs, formats):
+    want = package_request(accs, formats)
+    return (req is not None and set(want["accessions"]) <= set(req.get("accessions", []))
+            and set(want["include"]) <= set(req.get("include", [])))
+
+
+def drop_package(zpath):
+    for p in (zpath, request_path(zpath)):
+        if p.exists():
+            p.unlink()
+
+
 def fetch_package(args, opener, acc, zpath):
+    """Reuse a cached zip only when its request record covers this accession and every wanted format; a zip
+    without a record (older versions, v9.3) only when it holds a file of every wanted format."""
     if zpath.exists():
         try:
             with zipfile.ZipFile(zpath) as zf:
-                if "md5sum.txt" in zf.namelist():
-                    return "reused"
+                names = zf.namelist()
         except zipfile.BadZipFile:
-            pass
-        zpath.unlink()
+            names = []
+        if "md5sum.txt" in names:
+            req = read_request(zpath)
+            if request_covers(req, [acc], args.formats):
+                return "reused"
+            have = {dlcore.classify_member(n) for n in names if n.split("/")[-2:-1] == [acc]}
+            if req is None and all(f in have for f in args.formats if f in dlcore.DATASETS_INCLUDE):
+                return "reused"
+        drop_package(zpath)
     if args.engine == "datasets":
         datasets_download(args, [acc], zpath)
     else:
         download_url(opener, rest_url([acc], args.formats), zpath, args.api_key)
+    write_request(zpath, package_request([acc], args.formats))
     return "downloaded"
 
 
@@ -487,14 +553,17 @@ def do_one(args, opener, rec, action, m, out, work):
                 src = DirSource(xdir)
             else:
                 src = ZipSource(zpath)
+            req = read_request(zpath)
+            if req is not None and acc not in req.get("accessions", []):
+                raise RuntimeError(f"{zpath.name} was fetched for {req.get('accessions')}, not {acc}")
             try:
-                files, absent = collect(src, rec, args, out)
+                files, absent = collect(src, rec, args, out, None if req is None else req.get("include", []))
             finally:
                 src.close()
             record_entry(m, rec, files, absent, args.engine, action, out, args)
             if not args.keep_work:
                 if zpath.exists() and args.stage_download:
-                    zpath.unlink()
+                    drop_package(zpath)
                 if args.stage_extract and args.if_remove_temples:
                     shutil.rmtree(work / f"{acc}{args.suffix2_unzip_results}", ignore_errors=True)
             return acc, "ok", f"{len(files)} files" + (f"; absent at NCBI: {','.join(absent)}" if absent else "")
@@ -504,7 +573,7 @@ def do_one(args, opener, rec, action, m, out, work):
             last = f"{type(e).__name__}: {e}"
             log(f"  {acc}: attempt {i + 1}/{args.retries} failed: {last[:200]}")
             if zpath.exists() and ("md5" in last or "BadZip" in last or "zip" in last.lower()):
-                zpath.unlink()                     # corrupt package: fetch again
+                drop_package(zpath)                # corrupt package: fetch again
             if i < args.retries - 1:
                 time.sleep(min(60, args.retry_wait * 2 ** i))
     mark_failed(m, rec, last, out)
@@ -512,21 +581,28 @@ def do_one(args, opener, rec, action, m, out, work):
 
 
 def do_dehydrated(args, opener, todo, m, out, work):
-    """One dehydrated package per batch of 100 accessions, rehydrated file by file (resumable)."""
+    """One dehydrated package per batch of 100 accessions, rehydrated file by file (resumable).
+    The batch directory is named after a hash of its accessions and formats and has a request record
+    (<dir>.request.json, written after extraction), so a cached batch is reused only for the same request."""
     results = []
     recs = [r for r, _ in todo]
     for bi in range(0, len(recs), 100):
         batch = recs[bi:bi + 100]
-        tag = f"dehydrated_{bi // 100 + 1:04d}"
+        accs = [r["accession"] for r in batch]
+        req = package_request(accs, args.formats)
+        tag = (f"dehydrated_{bi // 100 + 1:04d}_"
+               + hashlib.sha1(json.dumps(req, sort_keys=True).encode()).hexdigest()[:10])
         zpath, pdir = work / f"{tag}.zip", work / tag
         try:
-            if not pdir.exists():
+            if not (pdir.exists() and read_request(pdir) == req):
+                if pdir.exists():
+                    shutil.rmtree(pdir)           # interrupted extraction (no request record yet)
                 if args.engine == "datasets":
-                    datasets_download(args, [r["accession"] for r in batch], zpath, dehydrated=True)
+                    datasets_download(args, accs, zpath, dehydrated=True)
                 else:
-                    download_url(opener, rest_url([r["accession"] for r in batch], args.formats, hydrated=False),
-                                 zpath, args.api_key)
+                    download_url(opener, rest_url(accs, args.formats, hydrated=False), zpath, args.api_key)
                 safe_extract(zpath, pdir)
+                write_request(pdir, req)
             rehydrate(args, opener, pdir)
         except Exception as e:
             for r in batch:
@@ -537,7 +613,7 @@ def do_dehydrated(args, opener, todo, m, out, work):
         for r in batch:
             src = DirSource(pdir)
             try:
-                files, absent = collect(src, r, args, out)
+                files, absent = collect(src, r, args, out, req["include"])
                 record_entry(m, r, files, absent, args.engine, acts[r["accession"]], out, args)
                 results.append((r["accession"], "ok", f"{len(files)} files"))
             except Exception as e:
@@ -545,6 +621,7 @@ def do_dehydrated(args, opener, todo, m, out, work):
                 results.append((r["accession"], "failed", f"{type(e).__name__}: {e}"))
         if not args.keep_work and all(x[1] == "ok" for x in results[-len(batch):]):
             shutil.rmtree(pdir, ignore_errors=True)
+            drop_package(pdir)
             if zpath.exists():
                 zpath.unlink()
     return results
