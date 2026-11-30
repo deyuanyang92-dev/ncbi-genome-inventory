@@ -317,15 +317,36 @@ def find_datasets(args):
     raise UsageError("datasets CLI not found; give --datasets PATH or use --engine http")
 
 
+def key_env(args):
+    """Child environment; the API key goes via NCBI_API_KEY, never argv (visible in ps / run_summary.json)."""
+    env = child_env(args.allow_proxy)
+    if args.api_key:
+        env["NCBI_API_KEY"] = args.api_key
+    return env
+
+
+def redact_argv(argv):
+    """Copy of argv with the values of --api-key / --email removed."""
+    out, skip = [], False
+    for tok in argv:
+        if skip:
+            out.append("<redacted>"); skip = False
+        elif tok in ("--api-key", "--email"):
+            out.append(tok); skip = True
+        elif tok.startswith(("--api-key=", "--email=")):
+            out.append(tok.split("=", 1)[0] + "=<redacted>")
+        else:
+            out.append(tok)
+    return out
+
+
 def datasets_download(args, accs, zpath, dehydrated=False):
     inc = ",".join(dlcore.DATASETS_INCLUDE[f] for f in args.formats if f in dlcore.DATASETS_INCLUDE) or "none"
     cmd = find_datasets(args) + ["download", "genome", "accession"] + accs + [
         "--include", inc, "--filename", str(zpath) + ".part", "--no-progressbar"]
     if dehydrated:
         cmd.append("--dehydrated")
-    if args.api_key:
-        cmd += ["--api-key", args.api_key]
-    r = subprocess.run(cmd, env=child_env(args.allow_proxy), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    r = subprocess.run(cmd, env=key_env(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                        universal_newlines=True)
     if r.returncode != 0:
         raise RuntimeError(f"datasets exit {r.returncode}: {r.stdout.strip()[-300:]}")
@@ -354,9 +375,7 @@ def rehydrate(args, opener, pkg_dir):
     if args.engine == "datasets":
         cmd = find_datasets(args) + ["rehydrate", "--directory", str(pkg_dir), "--max-workers",
                                      str(max(1, args.threads)), "--no-progressbar"]
-        if args.api_key:
-            cmd += ["--api-key", args.api_key]
-        r = subprocess.run(cmd, env=child_env(args.allow_proxy), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        r = subprocess.run(cmd, env=key_env(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            universal_newlines=True)
         if r.returncode != 0:
             raise RuntimeError(f"datasets rehydrate exit {r.returncode}: {r.stdout.strip()[-300:]}")
@@ -745,7 +764,7 @@ def main(argv=None):
     work = Path(a.work_dir) if a.work_dir else (out if a.mode else out / "_work")
     started = now()
     summary = {"tool": "genome_download.py", "version": __version__, "started": started,
-               "argv": sys.argv[1:] if argv is None else list(argv), "out": str(out),
+               "argv": redact_argv(sys.argv[1:] if argv is None else list(argv)), "out": str(out),
                "direct": not a.allow_proxy, "engine": a.engine, "dry_run": a.dry_run}
 
     # ---- direct connection policy
