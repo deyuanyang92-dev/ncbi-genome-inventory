@@ -30,7 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import core  # noqa: E402
-from ncbi import Client, NcbiError, resolve_taxid  # noqa: E402
+from ncbi import Client, NcbiError, make_transport, resolve_taxid  # noqa: E402
 from xlsx import write_xlsx  # noqa: E402
 
 TAXID_BATCH = 100      # OR clauses per Entrez query
@@ -563,7 +563,8 @@ def write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, arg
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("taxon", help="taxon name (e.g. Annelida) or NCBI taxid")
+    p.add_argument("taxon", nargs="?", help="taxon name (e.g. Annelida) or NCBI taxid")
+    p.add_argument("-t", "--taxon", dest="taxon_opt", metavar="TAXON", help="same as the positional TAXON")
     p.add_argument("-o", "--out", help="output directory (default: <taxon>_genome_inventory)")
     p.add_argument("--taxid", help="NCBI taxid when the name is ambiguous")
     p.add_argument("--all-versions", action="store_true", help="include superseded assembly versions")
@@ -574,12 +575,20 @@ def main(argv=None):
     p.add_argument("--refresh", action="store_true", help="ignore all cached raw responses and refetch everything")
     p.add_argument("--email", help="NCBI e-mail (else $NCBI_EMAIL)")
     p.add_argument("--api-key", help="NCBI API key (else $NCBI_API_KEY)")
+    p.add_argument("--ncbi-proxy", choices=["auto", "direct", "env"], default="direct",
+                   help="direct (default): ignore proxy variables; auto: direct, then the environment proxy when the "
+                        "direct connection fails (WARNING); env: use http(s)_proxy")
     args = p.parse_args(argv)
+    if args.taxon and args.taxon_opt and args.taxon != args.taxon_opt:
+        p.error(f"TAXON {args.taxon!r} and -t {args.taxon_opt!r} differ")
+    args.taxon = args.taxon or args.taxon_opt
+    if not args.taxon:
+        p.error("give a taxon (positional TAXON or -t)")
 
     taxon = args.taxon.strip().replace(" ", "_")
     out = Path(args.out or f"{taxon}_genome_inventory")
     cache = Cache(out / "raw", args.refresh)
-    cl = Client(args.email, args.api_key)
+    cl = Client(args.email, args.api_key, transport=make_transport(args.ncbi_proxy, log))
     try:
         taxid = args.taxid or cache.get("taxid", lambda: resolve_taxid(cl, args.taxon))
         log(f"{args.taxon} -> taxid {taxid}")

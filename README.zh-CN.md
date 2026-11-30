@@ -90,6 +90,7 @@ python3 genome_inventory.py 类群 [选项]
 | 选项 | 含义 |
 |---|---|
 | `类群` | 类群名（`Annelida`、`Polynoidae`、`Platynereis`）或 NCBI taxid（`6340`） |
+| `-t, --taxon 类群` | 与位置参数 `类群` 相同 |
 | `-o, --out 目录` | 输出目录（默认 `<类群>_genome_inventory`） |
 | `--taxid ID` | 类群名有重名时用 taxid 指定（工具会列出候选） |
 | `--update` | 重新检查 NCBI 和 GoaT 的组装名单，只为新物种、新样品补查原始数据、线粒体和分类阶元 |
@@ -98,6 +99,7 @@ python3 genome_inventory.py 类群 [选项]
 | `--no-worms` | 不做 WoRMS 学名匹配 |
 | `--no-goat` | 不查 GoaT（交叉核对和在测物种） |
 | `--email`、`--api-key` | NCBI 身份（否则读环境变量 `$NCBI_EMAIL`、`$NCBI_API_KEY`） |
+| `--ncbi-proxy direct\|auto\|env` | `direct`（默认）：忽略代理变量；`auto`：先直连，直连失败时才改走环境代理（有 WARNING）；`env`：使用 `http(s)_proxy` |
 
 ```bash
 python3 genome_inventory.py Polynoidae                          # 一个科
@@ -249,6 +251,8 @@ genome_download.py 按明确的过滤条件挑选组装，从 NCBI Datasets 下�
 遇到过的错误见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 
 ```bash
+# 最短写法：位置参数 taxon，输出目录自动为 Siboglinidae_genomes，用现成过滤方案，只预览
+python3 genome_download.py Siboglinidae --preset chromosome -n
 # 预览：西伯达虫科每个物种最好的染色体级组装，其余组装为什么被排除
 python3 genome_download.py -t Siboglinidae -o sib --best-per-species --assembly-level chromosome,complete --dry-run
 # 下载基因组 + GFF3 + 蛋白，gzip 压缩，按格式分目录，文件名为 属_种_登录号
@@ -276,8 +280,42 @@ python3 genome_download.py -i accessions.txt -o out --mode all --include genome,
 - **可靠性：** 每个组装带退避重试；--threads 并行；可续传（校验过的 zip 会复用，补水时 md5 已对的文件跳过）；
   支持 NCBI_API_KEY / --api-key。退出码：0 成功，1 部分失败或未找到，2 参数错误，3 NCBI 元数据错误，4 直连检查失败。
   Snakemake 示例：[examples/Snakefile](examples/Snakefile)。
-- **直连：** 下载从不使用代理变量，也不会回退到代理；只有 --allow-proxy 才会用代理。要证明走的是直连，用
+- **直连：** 下载从不使用代理变量，也不会回退到代理。`--ncbi-proxy direct`（默认）；`auto` 只允许元数据查询在直连失败时
+  改走代理（有 WARNING，并写入 run_summary.json），文件下载仍然直连；`env`（= `--allow-proxy`）显式让两者都走代理。要证明走的是直连，用
   `direct-download run --log-dir LOG -- python3 genome_download.py ...` 包一层。
+
+### 默认值、预设和短选项
+
+`genome_download.py -h` 只列 15 个常用选项，`--help-all` 列全部。所有旧命令行照常可用（隐藏的 v9.3 写法：
+`--output_dir`、`--max_tasks`、`--input2_extract`、`--allow-proxy`、`-kfs` 等）。
+
+- **TAXON** 是位置参数（`-t` 等价）。两者给了不同值、TAXON 与 `-i` / `--accessions` 同时给、或 TAXON 是一个已存在的文件，
+  都以退出码 2 结束。
+- **-o** 可省略：默认 `<taxon>_genomes`（含空格或为 taxid 时转成安全文件名，如 `Homo_sapiens_genomes`、`6340_genomes`）；
+  用 `-i` 时为 `<清单文件名>_genomes`。
+- **盘点表：** 当前目录下存在 `./<taxon>_genome_inventory/<taxon>_assemblies.tsv` 时自动使用（打印路径和日期，写入
+  run_summary.json），挑选范围限于表中的行；`--no-inventory` 关闭。
+
+| `--preset` | 展开为 |
+|---|---|
+| `reference` | `--refseq-category reference --source prefer-refseq --versions latest --exclude-atypical` |
+| `best` | `--best-per-species --source prefer-refseq --versions latest --exclude-atypical --exclude-mag --exclude-contaminated --exclude-alternate --exclude-mito-only` |
+| `chromosome` | `best` + `-l complete,chromosome` |
+| `annotated` | `best` + `--annotated yes -F genome,gff3,protein,cds,rna,summary` |
+| `phylo` | `best` + `-F genome,protein,summary --gzip --rename species`（BUSCO / patchwork 输入） |
+| `mirror` | `--source all --versions latest -F genome,gff3,gbff,protein,summary --on-superseded move` |
+
+预设只设默认值：命令行上写的选项会替换对应的那一项（`--preset chromosome -l complete` 只保留 complete）。`--exclude-mag`
+这类开关不能单独关掉，需改写成展开后的选项。`--preset list` 打印此表；运行日志和 run_summary.json 记录所用预设。
+
+| 短选项 | 长选项 | | 短选项 | 长选项 |
+|---|---|---|---|---|
+| `-t` | `--taxon` | | `-F`, `-f` | `--include`（也可 `--formats`） |
+| `-i` | `--inputfile` | | `-g` | `--genus`（精确属名，逗号或 @文件） |
+| `-o` | `--out` | | `-T` | `--taxids` |
+| `-s` | `--source` | | `-j` | `--threads` |
+| `-l` | `--assembly-level` | | `-r` | `--retries` |
+| `-n` | `--dry-run` | | | |
 
 ### 与同类工具对比
 

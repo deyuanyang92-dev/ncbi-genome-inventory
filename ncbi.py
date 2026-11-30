@@ -13,6 +13,7 @@ import io
 import json
 import os
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -37,6 +38,40 @@ def _urlopen(url, data=None):
     req = urllib.request.Request(url, data=data, headers={"Accept": "application/json, text/xml, */*"})
     with urllib.request.urlopen(req, timeout=300) as r:
         return r.read().decode("utf-8", errors="replace")
+
+
+def make_transport(mode, log=None):
+    """Transport for Client by --ncbi-proxy mode. direct: proxy variables ignored (default); env: urllib default
+    (http(s)_proxy honoured); auto: direct first, one retry via the environment proxy when the direct connection
+    fails (network error, not an HTTP status), with a WARNING. Returns a callable with .fallbacks (a list)."""
+    headers = {"Accept": "application/json, text/xml, */*"}
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    viaenv = urllib.request.build_opener()
+
+    def via(opener):
+        def t(url, data=None):
+            req = urllib.request.Request(url, data=data, headers=headers)
+            with opener.open(req, timeout=300) as r:
+                return r.read().decode("utf-8", errors="replace")
+        return t
+    return fallback_transport(via(direct), via(viaenv), log) if mode == "auto" else via(viaenv if mode == "env" else direct)
+
+
+def fallback_transport(primary, secondary, log=None):
+    fallbacks = []
+
+    def t(url, data=None):
+        try:
+            return primary(url, data) if data else primary(url)
+        except urllib.error.HTTPError:
+            raise
+        except OSError as e:     # URLError, timeout, connection reset
+            fallbacks.append(url[:120])
+            if log:
+                log(f"WARNING: direct connection failed ({type(e).__name__}: {e}); retrying via the environment proxy: {url[:80]}")
+            return secondary(url, data) if data else secondary(url)
+    t.fallbacks = fallbacks
+    return t
 
 
 def _error_in(body, expect=None):

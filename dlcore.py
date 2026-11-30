@@ -17,12 +17,19 @@ DATASETS_INCLUDE = {"genome": "genome", "gff3": "gff3", "gtf": "gtf", "gbff": "g
 REST_TYPES = {"genome": "GENOME_FASTA", "gff3": "GENOME_GFF", "gtf": "GENOME_GTF", "gbff": "GENOME_GBFF",
               "rna": "RNA_FASTA", "cds": "CDS_FASTA", "protein": "PROT_FASTA", "seq-report": "SEQUENCE_REPORT"}
 FORMAT_ALIASES = {"gff": "gff3", "fna": "genome", "fasta": "genome", "faa": "protein", "gbk": "gbff",
-                  "genbank": "gbff", "seq_report": "seq-report", "sequence-report": "seq-report"}
+                  "genbank": "gbff", "seq_report": "seq-report", "sequence-report": "seq-report",
+                  # ncbi-genome-download -F names
+                  "protein-fasta": "protein", "cds-fasta": "cds", "rna-fasta": "rna",
+                  "assembly-report": "seq-report",
+                  # genome_updater -f suffixes (a trailing .gz is dropped first)
+                  "genomic.fna": "genome", "genomic.gff": "gff3", "genomic.gbff": "gbff", "genomic.gtf": "gtf",
+                  "protein.faa": "protein", "rna_from_genomic.fna": "rna", "rna.fna": "rna",
+                  "cds_from_genomic.fna": "cds"}
 # collected file suffix per format (accession / species naming)
 SUFFIX = {"genome": "_genomic.fna", "gff3": "_genomic.gff3", "gtf": "_genomic.gtf", "gbff": "_genomic.gbff",
           "rna": "_rna.fna", "cds": "_cds_from_genomic.fna", "protein": "_protein.faa",
           "seq-report": "_sequence_report.jsonl", "summary": "_assembly_data_report.jsonl"}
-LEVELS = {"complete": "Complete Genome", "complete genome": "Complete Genome", "chromosome": "Chromosome",
+LEVELS = {"complete": "Complete Genome", "complete genome": "Complete Genome", "complete_genome": "Complete Genome", "chromosome": "Chromosome",
           "scaffold": "Scaffold", "contig": "Contig"}
 ACC_RE = re.compile(r"^(GC[AF])_(\d{9})(?:\.(\d+))?$")
 NUMERIC_FILTERS = ("min_size", "max_size", "max_contigs", "min_contig_n50", "min_scaffold_n50", "min_busco",
@@ -39,7 +46,7 @@ def parse_formats(text):
     for f in re.split(r"[,\s]+", (text or "").strip().lower()):
         if not f:
             continue
-        f = FORMAT_ALIASES.get(f, f)
+        f = FORMAT_ALIASES.get(f[:-3] if f.endswith(".gz") else f, f)
         if f == "none":
             continue
         if f not in FORMATS:
@@ -202,6 +209,11 @@ def _name_match(rec, names, fuzzy):
     return None
 
 
+def _genus_match(rec, genera, fuzzy):
+    g = (rec["genus"] or "").lower()
+    return any(g == x.lower() or (fuzzy and x.lower() in g) for x in genera) if g else False
+
+
 def _taxid_match(rec, taxids):
     ids = {rec["tax_id"]} | set(rec["ancestors"])
     hit = ids & set(taxids)
@@ -255,7 +267,7 @@ class Filters:
                  exclude_mito_only=False, exclude_ani_failed=False, released_after=None, released_before=None,
                  min_size=None, max_size=None, max_contigs=None, min_contig_n50=None, min_scaffold_n50=None,
                  min_busco=None, min_checkm_completeness=None, max_checkm_contamination=None,
-                 annotated="any", species=(), exclude_species=(), fuzzy_names=False, taxids=(),
+                 annotated="any", species=(), exclude_species=(), genus=(), fuzzy_names=False, taxids=(),
                  exclude_taxids=(), exclude_accessions=(), if_missing="drop", require_data=(),
                  same_sample_mito=False, where=(), max_per_species=None, max_per_genus=None)
         bad = set(kw) - set(d)
@@ -270,6 +282,8 @@ class Filters:
             raise UsageError(f"--if-missing {d['if_missing']!r}")
         if d["annotated"] not in ("any", "yes", "no"):
             raise UsageError(f"--annotated {d['annotated']!r}")
+        if d["levels"] and {x.strip().lower() for x in d["levels"]} == {"all"}:
+            d["levels"] = None          # genome_updater / ngd spelling for "any level"
         if d["levels"]:
             lv = set()
             for x in d["levels"]:
@@ -363,6 +377,8 @@ def record_reasons(r, F):
         hit = _name_match(r, F.exclude_species, F.fuzzy_names)
         if hit:
             reasons.append(f"species:excluded({hit})")
+    if F.genus and not _genus_match(r, F.genus, F.fuzzy_names):
+        reasons.append("genus:not_in_list")
     if F.taxids and not _taxid_match(r, F.taxids):
         reasons.append("taxid:not_in_list" + ("" if r["ancestors"] else "(no lineage)"))
     if F.exclude_taxids:
