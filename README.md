@@ -96,6 +96,7 @@ python3 genome_inventory.py TAXON [options]
 | Option | Meaning |
 |---|---|
 | `TAXON` | taxon name (`Annelida`, `Polynoidae`, `Platynereis`) or NCBI taxid (`6340`) |
+| `-t, --taxon TAXON` | same as the positional TAXON |
 | `-o, --out DIR` | output folder (default `<TAXON>_genome_inventory`) |
 | `--taxid ID` | use this taxid when the name is ambiguous (the tool lists the candidates) |
 | `--update` | check NCBI and GoaT for new assemblies; fetch raw data, mitogenomes and taxonomy only for new species/samples |
@@ -104,6 +105,7 @@ python3 genome_inventory.py TAXON [options]
 | `--no-worms` | skip WoRMS name matching |
 | `--no-goat` | skip GoaT (cross-check and species being sequenced) |
 | `--email`, `--api-key` | NCBI identity (otherwise `$NCBI_EMAIL`, `$NCBI_API_KEY`) |
+| `--ncbi-proxy direct\|auto\|env` | `direct` (default): proxy variables ignored; `auto`: direct first, the environment proxy only when the direct connection fails (WARNING); `env`: use `http(s)_proxy` |
 
 ```bash
 python3 genome_inventory.py Polynoidae                          # one family
@@ -282,6 +284,8 @@ still work. Standard library only. Design and exact filter semantics: [docs/DOWN
 errors met so far: [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ```bash
+# shortest form: positional taxon, output folder Siboglinidae_genomes, ready-made filter set, preview only
+python3 genome_download.py Siboglinidae --preset chromosome -n
 # preview: best chromosome-level assembly of each Siboglinidae species, why every other one was left out
 python3 genome_download.py -t Siboglinidae -o sib --best-per-species --assembly-level chromosome,complete --dry-run
 # download genome + GFF3 + protein, gzipped, one folder per format, files named Genus_species_ACC
@@ -293,7 +297,7 @@ python3 genome_download.py --inventory Annelida_assemblies.tsv --require-data Hi
 python3 genome_download.py -i accessions.txt -o out --mode all --include genome,gbff,gff3
 ```
 
-- **Inputs:** -t taxon name or taxid (with descendants), -i accession file / --accessions, --inventory TSV of this repo.
+- **Inputs:** TAXON (positional, or -t) name or taxid (with descendants), -i accession file / --accessions, --inventory TSV of this repo.
 - **Filters:** --source refseq|genbank|all|prefer-refseq|prefer-genbank (GCA/GCF twins deduplicated),
   --versions latest|all, --assembly-level, --refseq-category, --exclude-atypical / -mag / -contaminated / -alternate /
   -mito-only / -ani-failed, --released-after/-before, --min-size/--max-size, --max-contigs, --min-contig-n50,
@@ -312,8 +316,44 @@ python3 genome_download.py -i accessions.txt -o out --mode all --include genome,
 - **Reliability:** per-assembly retries with backoff, --threads, resumable (verified zips are reused, rehydration skips
   files whose md5 matches), NCBI_API_KEY / --api-key, exit codes 0 ok / 1 some failed or not found / 2 usage /
   3 NCBI metadata error / 4 direct check failed. Snakemake: [examples/Snakefile](examples/Snakefile).
-- **Direct connection:** downloads never use proxy variables (no fallback); --allow-proxy is the only way to use one.
+- **Direct connection:** downloads never use proxy variables (no fallback). `--ncbi-proxy direct` (default); `auto` lets
+  only the metadata queries retry through the proxy (WARNING, recorded in run_summary.json), file downloads stay direct;
+  `env` (= `--allow-proxy`) proxies both, explicitly.
   To prove it, wrap the run in `direct-download run --log-dir LOG -- python3 genome_download.py ...`.
+
+### Defaults, presets and short flags
+
+`genome_download.py -h` lists the 15 everyday options, `--help-all` every option. Every older command line keeps working
+(hidden v9.3 spellings: `--output_dir`, `--max_tasks`, `--input2_extract`, `--allow-proxy`, `-kfs`, ...).
+
+- **TAXON** is positional (`-t` is the same thing). Giving both with different values, or TAXON with `-i` / `--accessions`,
+  or a TAXON that is an existing file, exits with code 2.
+- **-o** is optional: `<taxon>_genomes` (taxon with spaces or a taxid is made filename-safe: `Homo_sapiens_genomes`,
+  `6340_genomes`), `<inputfile stem>_genomes` for `-i`.
+- **Inventory:** if `./<taxon>_genome_inventory/<taxon>_assemblies.tsv` exists, it is used automatically (path and date
+  are printed and stored in run_summary.json) and the run is limited to its rows; `--no-inventory` switches this off.
+
+| `--preset` | expands to |
+|---|---|
+| `reference` | `--refseq-category reference --source prefer-refseq --versions latest --exclude-atypical` |
+| `best` | `--best-per-species --source prefer-refseq --versions latest --exclude-atypical --exclude-mag --exclude-contaminated --exclude-alternate --exclude-mito-only` |
+| `chromosome` | `best` + `-l complete,chromosome` |
+| `annotated` | `best` + `--annotated yes -F genome,gff3,protein,cds,rna,summary` |
+| `phylo` | `best` + `-F genome,protein,summary --gzip --rename species` (BUSCO / patchwork input) |
+| `mirror` | `--source all --versions latest -F genome,gff3,gbff,protein,summary --on-superseded move` |
+
+A preset only sets defaults: any flag you type replaces that one value (`--preset chromosome -l complete` keeps only
+complete). Switches such as `--exclude-mag` cannot be switched off one by one; write the expanded flags instead.
+`--preset list` prints the table; the run log and run_summary.json record the preset.
+
+| short | long | | short | long |
+|---|---|---|---|---|
+| `-t` | `--taxon` | | `-F`, `-f` | `--include` (also `--formats`) |
+| `-i` | `--inputfile` | | `-g` | `--genus` (exact genus, comma or @file) |
+| `-o` | `--out` | | `-T` | `--taxids` |
+| `-s` | `--source` | | `-j` | `--threads` |
+| `-l` | `--assembly-level` | | `-r` | `--retries` |
+| `-n` | `--dry-run` | | | |
 
 ### Comparison
 
