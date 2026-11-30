@@ -594,7 +594,8 @@ def fetch_mito(cl, args, sel, out, m):
 
 # ---------------------------------------------------------------- CLI
 def build_parser():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                allow_abbrev=False)  # abbreviations would bypass redact_argv
     g = p.add_argument_group("input (one of)")
     g.add_argument("-t", "--taxon", help="taxon name or NCBI taxid (all descendants)")
     g.add_argument("-i", "--inputfile", help="accession list file (one per line; old v9.3 input)")
