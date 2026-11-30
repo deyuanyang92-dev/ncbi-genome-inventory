@@ -123,34 +123,45 @@ def fetch_taxonomy(cl, taxids, cache_file):
 
 
 # ---------------------------------------------------------------- manifest
+def migrate_manifest(m):
+    """Schema 1 ({base: entry} + history list) -> schema 2 ({accession: entry} + current {base: accession}).
+    The live entry wins over a history copy of the same accession."""
+    new = {}
+    for e in m.get("history", []):
+        if e.get("accession"):
+            new[e["accession"]] = dict(e, base=dlcore.split_acc(e["accession"])[1])
+    for base, e in m.get("entries", {}).items():
+        new[e.get("accession") or base] = dict(e, base=base)
+    out = {k: v for k, v in m.items() if k not in ("entries", "history")}
+    out.update(schema=2, entries=new, migrated_from_schema=m.get("schema", 1))
+    return out
+
+
 def load_manifest(path):
+    """manifest.json, schema 2: entries keyed by the full versioned accession (each version tracked on its
+    own), current = {base: accession} (derived, rewritten on save). Schema 1 files are migrated on load."""
     if not path.exists():
-        return {"schema": 1, "entries": {}, "history": []}
+        return {"schema": 2, "entries": {}, "current": {}}
     m = json.loads(path.read_text(encoding="utf-8"))
+    if int(m.get("schema", 1)) < 2:
+        m = migrate_manifest(m)
     m.setdefault("entries", {})
-    m.setdefault("history", [])
+    m["current"] = dlcore.current_pointers(m["entries"])
     return m
 
 
 def save_manifest(m, out):
     m["updated_at"] = now()
+    m["current"] = dlcore.current_pointers(m["entries"])
     tmp = out / "manifest.json.tmp"
     tmp.write_text(json.dumps(m, indent=1, ensure_ascii=False), encoding="utf-8")
     tmp.replace(out / "manifest.json")
     cols = ["base", "accession", "version", "status", "organism", "formats", "formats_absent", "n_files", "bytes",
             "downloaded_at", "engine", "note"]
     rows = []
-    for base, e in sorted(m["entries"].items()):
-        rows.append({"base": base, "accession": e.get("accession"), "version": e.get("version"),
+    for key, e in sorted(m["entries"].items()):
+        rows.append({"base": dlcore.entry_base(key, e), "accession": e.get("accession"), "version": e.get("version"),
                      "status": e.get("status"), "organism": e.get("organism", ""),
-                     "formats": ",".join(sorted({f["format"] for f in e.get("files", [])})),
-                     "formats_absent": ",".join(e.get("formats_absent", [])), "n_files": len(e.get("files", [])),
-                     "bytes": sum(f.get("bytes", 0) for f in e.get("files", [])),
-                     "downloaded_at": e.get("downloaded_at", ""), "engine": e.get("engine", ""),
-                     "note": e.get("note", "")})
-    for e in m["history"]:
-        rows.append({"base": dlcore.split_acc(e.get("accession", ""))[1], "accession": e.get("accession"),
-                     "version": e.get("version"), "status": e.get("status"), "organism": e.get("organism", ""),
                      "formats": ",".join(sorted({f["format"] for f in e.get("files", [])})),
                      "formats_absent": ",".join(e.get("formats_absent", [])), "n_files": len(e.get("files", [])),
                      "bytes": sum(f.get("bytes", 0) for f in e.get("files", [])),
@@ -487,32 +498,49 @@ def file_ok_fn(out, verify):
     return ok
 
 
+def supersede_older(m, sel, out, args):
+    """Forward-only supersession after the downloads: an entry is superseded when a higher version of the same
+    assembly is selected and complete, and the entry itself is not selected (--versions all keeps both)."""
+    sel_acc = {r["accession"] for r in sel}
+    newest = {}
+    for r in sel:
+        e = m["entries"].get(r["accession"])
+        if e and e.get("status") == "complete" and r["version"] is not None and \
+                (r["base"] not in newest or r["version"] > newest[r["base"]]["version"]):
+            newest[r["base"]] = r
+    changed = False
+    for acc, e in m["entries"].items():
+        new = newest.get(dlcore.entry_base(acc, e))
+        v = dlcore._ver(e)
+        if new is None or acc in sel_acc or e.get("status") == "superseded" or v is None or v >= new["version"]:
+            continue
+        e.update(status="superseded", superseded_by=new["accession"], superseded_at=now())
+        changed = True
+        if args.on_superseded == "move":
+            moved = []
+            for f in e.get("files", []):
+                src = out / f["path"]
+                if src.exists():
+                    dst = out / "_superseded" / f["path"]
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    src.replace(dst)
+                    moved.append(f"{src} -> {dst}")
+                    f["path"] = str(dst.relative_to(out))
+            with open(out / "file_actions.log", "a", encoding="utf-8") as fh:
+                for x in moved:
+                    fh.write(f"{now()}\tmove_superseded\t{x}\n")
+    return changed
+
+
 def record_entry(m, rec, files, absent, engine, action, out, args):
-    base = rec["base"]
     with LOCK:
-        old = m["entries"].get(base)
-        if old and old.get("accession") != rec["accession"]:
-            old = dict(old, status="superseded", superseded_by=rec["accession"], superseded_at=now())
-            if args.on_superseded == "move":
-                moved = []
-                for f in old.get("files", []):
-                    src = out / f["path"]
-                    if src.exists():
-                        dst = out / "_superseded" / f["path"]
-                        dst.parent.mkdir(parents=True, exist_ok=True)
-                        src.replace(dst)
-                        moved.append(f"{src} -> {dst}")
-                        f["path"] = str(dst.relative_to(out))
-                with open(out / "file_actions.log", "a", encoding="utf-8") as fh:
-                    for x in moved:
-                        fh.write(f"{now()}\tmove_superseded\t{x}\n")
-            m["history"].append(old)
+        old = m["entries"].get(rec["accession"])
         keep = []
-        if old and old.get("accession") == rec["accession"]:
+        if old:
             newfmt = {f["format"] for f in files}
             keep = [f for f in old.get("files", []) if f["format"] not in newfmt]
-        m["entries"][base] = {
-            "accession": rec["accession"], "version": rec["version"], "organism": rec["organism"],
+        m["entries"][rec["accession"]] = {
+            "accession": rec["accession"], "base": rec["base"], "version": rec["version"], "organism": rec["organism"],
             "species": rec["species"], "tax_id": rec["tax_id"], "status": "complete",
             "files": keep + files, "formats_requested": args.formats, "formats_absent": absent,
             "downloaded_at": now(), "engine": args.engine + ("+dehydrated" if args.dehydrated else ""),
@@ -522,13 +550,14 @@ def record_entry(m, rec, files, absent, engine, action, out, args):
 
 def mark_failed(m, rec, err, out):
     with LOCK:
-        e = m["entries"].get(rec["base"])
-        if e and e.get("accession") == rec["accession"]:
+        e = m["entries"].get(rec["accession"])
+        if e:
             e["note"] = f"last attempt failed: {err}"[:300]
             if e.get("status") != "complete":
                 e["status"] = "incomplete"
-        elif not e:
-            m["entries"][rec["base"]] = {"accession": rec["accession"], "version": rec["version"],
+        else:
+            m["entries"][rec["accession"]] = {"accession": rec["accession"], "base": rec["base"],
+                                         "version": rec["version"],
                                          "organism": rec["organism"], "status": "incomplete", "files": [],
                                          "note": f"failed: {err}"[:300]}
         save_manifest(m, out)
@@ -655,7 +684,7 @@ def fetch_mito(cl, args, sel, out, m):
                     f.write(data)
                 tmp.replace(final)
                 with LOCK:
-                    e = m["entries"].get(r["base"])
+                    e = m["entries"].get(r["accession"])
                     if e:
                         e["files"] = [f for f in e["files"] if f["format"] != "mito-" + kind] + [
                             {"format": "mito-" + kind, "path": str(final.relative_to(out)), "source": macc,
@@ -978,7 +1007,7 @@ def main(argv=None):
             log(f"could not look up {len(absent)} manifest accession(s): {e}")
     gone = dlcore.classify_gone(m["entries"], sel, recs, lookup)
     for g in gone:
-        e = m["entries"].get(dlcore.split_acc(g["accession"])[1])
+        e = m["entries"].get(g["accession"])
         if e is not None and g["action"] != "superseded":
             e["ncbi_check"] = f"{g['action']} ({now()[:10]}): {g['detail']}"
     if not a.dry_run:
@@ -1008,8 +1037,9 @@ def main(argv=None):
             log(f"usage error: {e}")
             return EXIT_USAGE
         if a.mito:
-            fetch_mito(cl, a, [r for r in sel if m["entries"].get(r["base"], {}).get("accession") == r["accession"]],
-                       out, m)
+            fetch_mito(cl, a, [r for r in sel if r["accession"] in m["entries"]], out, m)
+    if not a.dry_run and supersede_older(m, sel, out, a):
+        save_manifest(m, out)
     res = {acc: (st, msg) for acc, st, msg in results}
     rep_rows = []
     for row in plan_rows + gone:

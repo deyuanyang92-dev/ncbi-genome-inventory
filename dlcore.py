@@ -499,28 +499,54 @@ def select(records, F):
 
 
 # ---------------------------------------------------------------- manifest / incremental update
+def entry_base(acc, e):
+    return e.get("base") or split_acc(acc)[1]
+
+
+def _ver(e):
+    v = e.get("version")
+    return None if v in (None, "") else int(v)
+
+
+def current_pointers(entries):
+    """{base: accession}: per assembly the highest version recorded complete (else the highest not
+    superseded). Manifest schema 2 keys entries by the full versioned accession; this is the 'current' map."""
+    best = {}
+    for acc, e in entries.items():
+        if e.get("status") == "superseded":
+            continue
+        k = (e.get("status") == "complete", _ver(e) or 0, acc)
+        b = entry_base(acc, e)
+        if b not in best or k > best[b][0]:
+            best[b] = (k, acc)
+    return {b: v[1] for b, v in sorted(best.items())}
+
+
 def plan_update(selected, manifest, formats, file_ok=lambda p, md5: True):
-    """Compare the selection with the local manifest ({base: entry}). Returns (todo, report_rows).
+    """Compare the selection with the local manifest ({accession: entry}, schema 2). Returns (todo, report_rows).
     todo: [(record, action)] with action new|updated|incomplete; unchanged ones are not in todo.
-    An entry is 'complete' for the requested formats when every format is either collected (file present and
-    md5 still matching via file_ok) or recorded as absent from NCBI's package (formats_absent)."""
+    Each version is tracked on its own, so selecting two versions of one assembly never makes them replace
+    each other. An entry is 'complete' for the requested formats when every format is either collected (file
+    present and md5 still matching via file_ok) or recorded as absent from NCBI's package (formats_absent)."""
+    by_base = {}
+    for acc, e in manifest.items():
+        by_base.setdefault(entry_base(acc, e), []).append((acc, e))
     todo, rows = [], []
     for r in selected:
-        e = manifest.get(r["base"])
+        e = manifest.get(r["accession"])
         if e is None:
-            todo.append((r, "new"))
-            rows.append({"accession": r["accession"], "action": "new", "previous": "", "detail": ""})
-            continue
-        if r["version"] is not None and e.get("version") is not None and int(e["version"]) < r["version"]:
-            todo.append((r, "updated"))
-            rows.append({"accession": r["accession"], "action": "updated", "previous": e["accession"],
-                         "detail": f"v{e['version']} -> v{r['version']}"})
-            continue
-        if e.get("accession") != r["accession"]:
-            # manifest holds a newer version than the selection (--versions all / old accession listed)
-            todo.append((r, "new"))
-            rows.append({"accession": r["accession"], "action": "new", "previous": e.get("accession", ""),
-                         "detail": "manifest holds another version of this assembly"})
+            others = [(acc, x) for acc, x in by_base.get(r["base"], []) if x.get("status") != "superseded"
+                      and _ver(x) is not None and r["version"] is not None]
+            older = sorted((x for x in others if _ver(x[1]) < r["version"]), key=lambda x: _ver(x[1]))
+            newer = [acc for acc, x in others if _ver(x) > r["version"]]
+            if older and not newer:
+                todo.append((r, "updated"))
+                rows.append({"accession": r["accession"], "action": "updated", "previous": older[-1][0],
+                             "detail": f"v{_ver(older[-1][1])} -> v{r['version']}"})
+            else:
+                todo.append((r, "new"))
+                rows.append({"accession": r["accession"], "action": "new", "previous": ",".join(sorted(newer)),
+                             "detail": "manifest also holds a newer version of this assembly" if newer else ""})
             continue
         have = {f["format"] for f in e.get("files", []) if file_ok(f["path"], f.get("md5"))}
         missing = [f for f in formats if f not in have and f not in e.get("formats_absent", [])]
@@ -534,22 +560,25 @@ def plan_update(selected, manifest, formats, file_ok=lambda p, md5: True):
 
 
 def classify_gone(manifest, selected, pool, lookup):
-    """Manifest entries whose accession is not (or no longer the version) in the selection.
+    """Manifest entries ({accession: entry}) whose accession is not in the selection.
     pool: every record fetched this run (selected or not); lookup: {accession: report-record or None} for
     manifest accessions absent from the pool (queried with all_assemblies; None = NCBI returned nothing).
-    Returns report rows: superseded (a newer version was selected), replaced (NCBI status previous),
-    suppressed_or_withdrawn (NCBI no longer returns it), no_longer_selected (still current, filtered out now)."""
-    sel_base = {r["base"]: r for r in selected}
+    Returns report rows: superseded (a newer version was selected; never an older one), replaced (NCBI status
+    previous), suppressed_or_withdrawn (NCBI no longer returns it), no_longer_selected (still current, filtered
+    out now)."""
+    sel_acc = {r["accession"] for r in selected}
+    sel_base = {}
+    for r in selected:
+        if r["base"] not in sel_base or (r["version"] or 0) > (sel_base[r["base"]]["version"] or 0):
+            sel_base[r["base"]] = r
     by_acc = {r["accession"]: r for r in pool}
     rows = []
-    for base, e in sorted(manifest.items()):
-        acc = e.get("accession", "")
-        if e.get("status") == "superseded":
+    for key, e in sorted(manifest.items()):
+        acc = e.get("accession", "") or key
+        if e.get("status") == "superseded" or acc in sel_acc:
             continue
-        s = sel_base.get(base)
-        if s is not None and s["accession"] == acc:
-            continue
-        if s is not None:
+        s = sel_base.get(entry_base(key, e))
+        if s is not None and s["version"] is not None and _ver(e) is not None and s["version"] > _ver(e):
             rows.append({"accession": acc, "action": "superseded", "previous": "",
                          "detail": f"superseded_by={s['accession']}"})
             continue

@@ -380,10 +380,9 @@ def test_plan_update_actions():
     rs = {r["accession"]: r for r in recs()}
     sel = [rs["GCA_978021825.2"], rs["GCA_034190875.2"], rs["GCA_903813345.2"], rs["GCA_025642075.2"],
            rs["GCA_001703475.2"]]
-    man = {"GCA_978021825": _entry("GCA_978021825.2", ("genome", "gff3")),
-           "GCA_034190875": _entry("GCA_034190875.1"),
-           "GCA_903813345": _entry("GCA_903813345.2", ("genome",)),
-           "GCA_025642075": _entry("GCA_025642075.2", ("genome",), absent=("gff3",))}
+    man = {e["accession"]: e for e in (_entry("GCA_978021825.2", ("genome", "gff3")), _entry("GCA_034190875.1"),
+                                       _entry("GCA_903813345.2", ("genome",)),
+                                       _entry("GCA_025642075.2", ("genome",), absent=("gff3",)))}
     todo, rows = dlcore.plan_update(sel, man, ["genome", "gff3"])
     act = {r["accession"]: r["action"] for r in rows}
     assert act == {"GCA_978021825.2": "unchanged", "GCA_034190875.2": "updated", "GCA_903813345.2": "incomplete",
@@ -396,11 +395,12 @@ def test_plan_update_actions():
 
 def test_classify_gone():
     rs = {r["accession"]: r for r in recs()}
-    man = {"GCA_034190875": _entry("GCA_034190875.1"),       # newer version selected -> superseded
-           "GCA_978021845": _entry("GCA_978021845.1"),       # status previous, not selected -> replaced
-           "GCA_999999995": _entry("GCA_999999995.1"),       # NCBI no longer returns it
-           "GCA_055472225": _entry("GCA_055472225.1"),       # current but filtered out now
-           "GCA_978021825": _entry("GCA_978021825.2")}       # selected, same version
+    man = {e["accession"]: e for e in (
+        _entry("GCA_034190875.1"),       # newer version selected -> superseded
+        _entry("GCA_978021845.1"),       # status previous, not selected -> replaced
+        _entry("GCA_999999995.1"),       # NCBI no longer returns it
+        _entry("GCA_055472225.1"),       # current but filtered out now
+        _entry("GCA_978021825.2"))}      # selected, same version
     sel = [rs["GCA_034190875.2"], rs["GCA_978021825.2"]]
     rows = dlcore.classify_gone(man, sel, list(rs.values()), {"GCA_999999995.1": None})
     act = {r["accession"]: r["action"] for r in rows}
@@ -568,7 +568,7 @@ def test_end_to_end_dry_run_then_download_then_rerun(offline, tmp_path):
     assert gd.main(args[:1] + ["GCA_978021825.2,GCA_034190875.2"] + args[2:]) == 0
     assert offline["downloads"] == 2
     m = json.loads((out / "manifest.json").read_text())
-    assert m["entries"]["GCA_978021825"]["status"] == "complete"
+    assert m["entries"]["GCA_978021825.2"]["status"] == "complete" and m["current"]["GCA_978021825"] == "GCA_978021825.2"
     assert (out / "GCA_978021825.2_genomic.fna").exists() and not (out / "_work" / "GCA_978021825.2.zip").exists()
     # rerun: nothing new
     assert gd.main(args[:1] + ["GCA_978021825.2,GCA_034190875.2"] + args[2:]) == 0
@@ -590,8 +590,9 @@ def test_end_to_end_new_version_supersedes_and_keeps_files(offline, tmp_path):
     offline["reports"] = [rep("GCA_034190875.2")]
     assert gd.main(["--accessions", "GCA_034190875.2", "-o", str(out), "--retry-wait", "0"]) == 0
     m = json.loads((out / "manifest.json").read_text())
-    assert m["entries"]["GCA_034190875"]["accession"] == "GCA_034190875.2"
-    assert m["history"][0]["status"] == "superseded" and m["history"][0]["superseded_by"] == "GCA_034190875.2"
+    assert m["current"]["GCA_034190875"] == "GCA_034190875.2"
+    old = m["entries"]["GCA_034190875.1"]
+    assert old["status"] == "superseded" and old["superseded_by"] == "GCA_034190875.2"
     assert (out / "GCA_034190875.1_genomic.fna").exists()         # kept by default
     assert "\tupdated\t" in (out / "update_report.tsv").read_text()
 
@@ -610,7 +611,7 @@ def test_end_to_end_md5_failure_exit_1_and_retry(offline, monkeypatch, tmp_path)
     out2 = tmp_path / "o2"
     assert gd.main(["--accessions", "GCA_978021825.2", "-o", str(out2), "--retries", "2", "--retry-wait", "0"]) == 1
     m = json.loads((out2 / "manifest.json").read_text())
-    assert m["entries"]["GCA_978021825"]["status"] == "incomplete"
+    assert m["entries"]["GCA_978021825.2"]["status"] == "incomplete"
     assert json.loads((out2 / "run_summary.json").read_text())["failed"] == ["GCA_978021825.2"]
 
 
