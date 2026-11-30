@@ -656,9 +656,12 @@ def do_dehydrated(args, opener, todo, m, out, work):
     return results
 
 
-def fetch_mito(cl, args, sel, out, m):
-    """Mitogenome FASTA / GenBank of the inventory's mito_accession (same sample only unless allowed)."""
-    rows = []
+def fetch_mito(cl, args, sel, out, m, file_ok=None):
+    """Mitogenome FASTA / GenBank of the inventory's mito_accession (same sample only unless allowed).
+    Planned on its own, independent of the genome downloads: a kind already held for the same mitogenome
+    accession (and passing file_ok) is skipped. Returns (rows, failed) with failed = ["acc:kind", ...]."""
+    rows, failed = [], []
+    file_ok = file_ok or file_ok_fn(out, False)
     for r in sel:
         inv = r["inv"] or {}
         macc, src = inv.get("mito_accession", ""), inv.get("mito_source_derived", "")
@@ -669,6 +672,11 @@ def fetch_mito(cl, args, sel, out, m):
             rows.append((r["accession"], macc, f"skipped: {src or 'source unknown'} (use --mito-allow-substitute)"))
             continue
         for kind in args.mito:
+            held = next((f for f in (m["entries"].get(r["accession"]) or {}).get("files", [])
+                         if f["format"] == "mito-" + kind and f.get("source") == macc), None)
+            if held and file_ok(held["path"], held.get("md5")):
+                rows.append((r["accession"], macc, f"{kind} present"))
+                continue
             rettype, ext, head = {"fasta": ("fasta", "_mito.fasta", ">"), "gb": ("gb", "_mito.gb", "LOCUS")}[kind]
             try:
                 text = cl.efetch_ids("nuccore", [macc], rettype=rettype, retmode="text")
@@ -692,10 +700,11 @@ def fetch_mito(cl, args, sel, out, m):
                 rows.append((r["accession"], macc, f"{kind} ok ({src})"))
             except Exception as e:
                 rows.append((r["accession"], macc, f"{kind} failed: {e}"))
+                failed.append(f"{r['accession']}:{kind}")
     save_manifest(m, out)
     write_tsv(out / "mito_report.tsv", ["assembly", "mito_accession", "result"],
               [dict(zip(["assembly", "mito_accession", "result"], x)) for x in rows])
-    return rows
+    return rows, failed
 
 
 # ---------------------------------------------------------------- CLI
@@ -1053,8 +1062,16 @@ def main(argv=None):
         except UsageError as e:
             log(f"usage error: {e}")
             return EXIT_USAGE
-        if a.mito:
-            fetch_mito(cl, a, [r for r in sel if r["accession"] in m["entries"]], out, m)
+    mito_failed = []
+    if a.mito and not a.dry_run:     # planned on its own: a mitogenome asked for later is fetched too
+        done = [r for r in sel if (m["entries"].get(r["accession"]) or {}).get("status") == "complete"]
+        rows, mito_failed = fetch_mito(cl, a, done, out, m, file_ok_fn(out, a.verify_existing))
+        log(f"mito: {sum(x[2].endswith(' present') for x in rows)} present, "
+            f"{sum(' ok (' in x[2] for x in rows)} fetched, {len(mito_failed)} failed")
+        summary["mito_failed"] = mito_failed
+    elif a.mito:
+        log(f"mito (dry-run): would check {len(a.mito)} kind(s) for {len(sel)} selected assembl"
+            f"{'y' if len(sel) == 1 else 'ies'}")
     if not a.dry_run and supersede_older(m, sel, out, a):
         save_manifest(m, out)
     res = {acc: (st, msg) for acc, st, msg in results}
@@ -1066,7 +1083,7 @@ def main(argv=None):
     write_tsv(out / "update_report.tsv", ["accession", "action", "previous", "detail", "result"], rep_rows)
     failed = [x for x in results if x[1] != "ok"]
     summary.update(finished=now(), downloaded=len(results) - len(failed), failed=[x[0] for x in failed])
-    code = EXIT_FAILED if failed or not_found else EXIT_OK
+    code = EXIT_FAILED if failed or not_found or mito_failed else EXIT_OK
     summary["exit_code"] = code
     (out / "run_summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
     log(f"done: {len(results) - len(failed)} ok, {len(failed)} failed, {len(not_found)} not found -> exit {code}; "
