@@ -26,24 +26,43 @@ genome_download.py reuses them, so the inventory table and the download selectio
    (decision, stage, all reasons, notes, rank inside its species, rank key in words).
    - record: every per-record filter, *all* failing reasons listed (not just the first)
    - exclude: --exclude-accessions
-   - pair: --source prefer-refseq / prefer-genbank
+   - pair: --source prefer-refseq / prefer-genbank. Pair links are built in both directions over all records
+     (dlcore.pair_links): NCBI does not always mirror paired_accession (GCF_000326865.1 -> GCA_000326865.1, but
+     GCA_000326865.1 -> GCF_000326865.2), so exclusion and preference check every twin, not one field.
+   - --inventory: rows often list only the GCA. The twins named in the inventory column "Assembly Paired Assembly
+     Accession" and in the reports' paired_accession are fetched in a second call so prefer-refseq can choose; a twin
+     NCBI does not return is logged, not counted as not_found. The twin gets the inventory row of its partner.
    - cap: --max-per-species / --best-per-species, then --max-per-genus
-4. **Plan** (dlcore.plan_update) against manifest.json: new / updated (newer version of a base accession) /
+4. **Plan** (dlcore.plan_update) against manifest.json (schema 2: entries keyed by the full accession, so
+   --versions all keeps v1 and v2 side by side; "current" maps each base accession to its highest complete version;
+   a schema 1 manifest is migrated on load, history first, live entries win, migrated_from_schema recorded):
+   new / updated (a newer version of an assembly whose older version is held) /
    incomplete (a requested format missing, or a recorded file missing or failing md5 with --verify-existing) /
    unchanged. classify_gone reports manifest entries not selected any more: superseded, replaced (NCBI status
    previous), suppressed_or_withdrawn (Datasets no longer returns the accession), no_longer_selected.
 5. **Download** (unless --dry-run): per assembly, Datasets REST download zip (default engine http = urllib with no proxy
    handler) or the datasets CLI (--engine datasets). --dehydrated: one dehydrated package per 100 assemblies, then
    rehydration (datasets rehydrate, or our own reader of ncbi_dataset/fetch.txt that skips files whose md5 already
-   matches).
+   matches). Every package records its request (accessions + Datasets include list) in <zip or dir>.request.json;
+   a cached zip / dehydrated directory is reused only when its record covers what this run needs. Dehydrated work
+   directories are named dehydrated_NNNN_<sha1 of request>, so a changed batch never reuses an old directory. A
+   cached zip without a record (made before this change) is reused only if it contains every wanted format. collect
+   fails ("not in package", "package was fetched without X") instead of recording a never-requested format as absent.
 6. **Collect** (genome_download.collect): every wanted member is streamed to a .part file while its md5 is computed and
    compared with md5sum.txt from the package; optional gzip; only when all members verify are the .part files renamed
    into place, so a failed assembly leaves no partial files. The batch assembly_data_report.jsonl is cut down to the
-   assembly's own line (format "summary").
+   assembly's own line (format "summary"); its manifest md5 is that of the written file (ncbi_md5 keeps NCBI's md5 of
+   the whole batch file). The same holds for every --gzip file.
 7. **Record** in manifest.json / manifest.tsv (accession, version, status, time, files with md5 and size,
    formats_absent = formats NCBI does not have for this assembly, e.g. rna for most viruses). A replaced version moves
-   to history with status superseded and superseded_by; its files stay where they are (default) or move to
-   <out>/_superseded/ with --on-superseded move (logged in file_actions.log). Nothing is ever deleted from <out>.
+   to status superseded with superseded_by, only after the downloads and only forward: an entry is superseded when a
+   higher version of the same assembly is selected and complete and the entry itself is not selected. Its files stay
+   where they are (default) or move to <out>/_superseded/ with --on-superseded move (logged in file_actions.log).
+   Nothing is ever deleted from <out>.
+8. **Mitogenomes** (--mito, needs --inventory) are planned on their own, after the genome downloads and whether or
+   not anything else was downloaded: for every selected entry with status complete, a kind already held for the same
+   mito_accession (file_ok, md5 with --verify-existing) is skipped, the rest are fetched. Results in mito_report.tsv;
+   failures as "acc:kind" in run_summary.json mito_failed and exit code 1. --dry-run only logs the mito plan.
 
 ## 3. Filter semantics
 
@@ -108,7 +127,7 @@ run: direct-download run --log-dir LOG -- python3 genome_download.py ...
 
 ## 6. Exit codes and machine-readable output
 
-0 all selected assemblies complete; 1 some failed or some listed accessions were not found; 2 usage error;
+0 all selected assemblies complete; 1 some failed, some listed accessions were not found, or a --mito fetch failed; 2 usage error;
 3 metadata (NCBI query) error; 4 direct-connection check failed. run_summary.json holds argv, counts, plan, failed
 and not_found lists and the exit code; manifest.json is the state for the next run. Output names are fixed, so
 Snakemake can use manifest.json or run_summary.json as the rule output (examples/Snakefile).

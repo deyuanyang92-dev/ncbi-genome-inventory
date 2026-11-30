@@ -37,3 +37,24 @@ Errors met while building and piloting genome_download.py (2026-11-30), with cau
 - CheckM options take a fraction or a percent (0.05 or 5 on the command line); Filters() itself takes fractions.
 - urllib drops a ProxyHandler({}) from the opener (it has no *_open methods), so "no ProxyHandler with proxies" is the
   right check, not "an empty ProxyHandler is present".
+
+## E6. Review findings fixed 2026-11-30 (Codex review of feature/genome-download)
+Each was reproduced first by a failing test in tests/test_download_fixes.py.
+- Cached dehydrated batch missed new assemblies: the work dir dehydrated_NNNN was reused by index although the batch
+  had changed. Fix: dehydrated_NNNN_<sha1(request)> plus <dir>.request.json; reused only when the record matches.
+  Old dehydrated_NNNN directories are left in _work unused (not deleted).
+- Added formats recorded as absent: a cached zip fetched with fewer formats was reused and the missing formats became
+  formats_absent for good. Fix: <zip>.request.json; reuse only if the request covers the formats; collect raises
+  "package was fetched without X". A legacy zip with no record is reused only if it has every wanted format
+  (--mode only_collect on such a zip keeps the old absent behaviour for formats really missing from it).
+- Multiple versions overwrote each other (manifest keyed by base accession) and v2 could be marked superseded_by v1.
+  Fix: manifest schema 2 keyed by full accession, current pointers, forward-only supersede_older after downloads;
+  schema 1 migrates automatically.
+- --inventory with only GCA rows: prefer-refseq had no GCF to prefer. Fix: twins fetched in a second call.
+- Asymmetric paired_accession (GCA_000326865.1 -> GCF_000326865.2): excluding GCF_000326865.1 did not exclude its GCA,
+  prefer-refseq kept both. Fix: dlcore.pair_links, both directions.
+- --mito added on a later run fetched nothing (mito ran only when genomes were downloaded) and failures kept exit 0.
+  Fix: independent mito planning, mito_failed, exit 1.
+- Split summary (and --gzip files) recorded NCBI's batch md5, so --verify-existing re-fetched them every run. Fix: md5
+  of the written file, ncbi_md5 kept. Manifests written before the fix re-fetch those assemblies once under
+  --verify-existing, then stay stable.
