@@ -17,10 +17,12 @@ Every run writes <out>/selection.tsv, filter_reasons.tsv, assemblies_selected.ts
 manifest.json/.tsv and run_summary.json; --dry-run stops before downloading.
 
 Downloads go DIRECT: proxy variables are ignored by this script and removed from the environment of the
-datasets CLI; --allow-proxy is the only way to use a proxy. Exit codes: 0 ok, 1 some assemblies failed or
+datasets CLI; --ncbi-proxy env (= --allow-proxy) is the only way to proxy downloads
+(--ncbi-proxy auto: only metadata queries fall back to the proxy, with a WARNING). Exit codes: 0 ok, 1 some assemblies failed or
 were not found, 2 usage error, 3 metadata (NCBI query) error, 4 direct-connection policy error.
 
 Examples:
+  python3 genome_download.py Siboglinidae --preset chromosome -n      # new style; -h = short help, --help-all = all
   python3 genome_download.py -t Siboglinidae -o sib --best-per-species --assembly-level chromosome,complete --dry-run
   python3 genome_download.py -i accessions.txt -o genomes --include genome,gff3,protein --gzip
   python3 genome_download.py --inventory Annelida_assemblies.tsv --require-data HiFi,Hi-C --mito fasta -o hifi
@@ -34,6 +36,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -47,6 +50,7 @@ from pathlib import Path
 
 import core
 import dlcore
+import ncbi
 from dlcore import UsageError
 from ncbi import DATASETS, Client, NcbiError, resolve_taxid
 
@@ -708,21 +712,75 @@ def fetch_mito(cl, args, sel, out, m, file_ok=None):
 
 
 # ---------------------------------------------------------------- CLI
-def build_parser():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-                                allow_abbrev=False)  # abbreviations would bypass redact_argv
+# presets (docs/CLI_DESIGN.md section 3): each is an option list; its values become argparse defaults,
+# so any flag on the command line replaces that one value.
+_BEST = ["--best-per-species", "--source", "prefer-refseq", "--versions", "latest", "--exclude-atypical",
+         "--exclude-mag", "--exclude-contaminated", "--exclude-alternate", "--exclude-mito-only"]
+PRESETS = {
+    "reference": ["--refseq-category", "reference", "--source", "prefer-refseq", "--versions", "latest",
+                  "--exclude-atypical"],
+    "best": _BEST,
+    "chromosome": _BEST + ["-l", "complete,chromosome"],
+    "annotated": _BEST + ["--annotated", "yes", "-F", "genome,gff3,protein,cds,rna,summary"],
+    "phylo": _BEST + ["-F", "genome,protein,summary", "--gzip", "--rename", "species"],
+    "mirror": ["--source", "all", "--versions", "latest", "-F", "genome,gff3,gbff,protein,summary",
+               "--on-superseded", "move"],
+}
+# options listed in the default -h (the rest: --help-all)
+SHORT_HELP = {"taxon_pos", "taxon_opt", "inputfile", "inventory", "out", "preset", "source", "assembly_level",
+              "include", "species", "best_per_species", "mito", "threads", "dry_run", "ncbi_proxy", "help_all",
+              "version"}
+EXAMPLES = """
+Examples:
+  genome_download.py Siboglinidae --preset chromosome -n
+  genome_download.py -i acc.txt -F genome,gff3
+  genome_download.py Annelida --require-data HiFi --mito fasta     # <taxon>_genome_inventory/ picked up automatically
+  genome_download.py -i acc.txt -o out --mode all --include genome,gbff,gff3   # old v9.3 line, still works
+"""
+
+
+def preset_table():
+    return "\n".join(f"  {k:<11} {' '.join(v)}" for k, v in PRESETS.items())
+
+
+def preset_defaults(name):
+    p0 = build_parser(presets=False)
+    ns = p0.parse_args(PRESETS[name])
+    return {k: v for k, v in vars(ns).items() if v != p0.get_default(k)}
+
+
+def build_parser(full=False, presets=True):
+    p = argparse.ArgumentParser(description=__doc__ if full else __doc__.split("\n\n")[0] + "\n(--help-all: every option)",
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                allow_abbrev=False, add_help=False,   # abbreviations would bypass redact_argv
+                                epilog=(EXAMPLES + """
+Legacy spellings still accepted: --output_dir (= -o), --max_tasks (= -j), --input2_extract (= --work-dir),
+--allow-proxy (= --ncbi-proxy env), -kfs/--keep_files_in_subdir, --formats (= --include). Presets:
+""" + preset_table()) if full else EXAMPLES)
+    p.add_argument("-h", "--help", action="help", help="short help (--help-all: every option)")
+    p.add_argument("--help-all", action="store_true", help="show every option, grouped")
     g = p.add_argument_group("input (one of)")
-    g.add_argument("-t", "--taxon", help="taxon name or NCBI taxid (all descendants)")
+    g.add_argument("taxon_pos", nargs="?", metavar="TAXON", help="taxon name or NCBI taxid (all descendants)")
+    g.add_argument("-t", "--taxon", dest="taxon_opt", metavar="TAXON", help="same as the positional TAXON")
     g.add_argument("-i", "--inputfile", help="accession list file (one per line; old v9.3 input)")
     g.add_argument("--accessions", help="comma-separated accessions")
-    g.add_argument("--inventory", help="<taxon>_assemblies.tsv from genome_inventory.py")
-    p.add_argument("-o", "--output_dir", "--out", dest="out", required=True, help="output directory")
+    g.add_argument("--inventory", help="<taxon>_assemblies.tsv from genome_inventory.py (default: picked up from "
+                                       "./<taxon>_genome_inventory/ when it exists)")
+    g.add_argument("--no-inventory", action="store_true", help="do not pick up an existing inventory automatically")
+    p.add_argument("-o", "--out", dest="out", help="output directory (default: <taxon>_genomes, or "
+                                                   "<inputfile stem>_genomes)")
+    p.add_argument("--output_dir", dest="out", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    if presets:
+        p.add_argument("--preset", choices=sorted(PRESETS) + ["list"],
+                       help="ready-made filter set: " + ", ".join(PRESETS) + " (list = show them); "
+                            "explicit flags override it")
     f = p.add_argument_group("filters")
-    f.add_argument("--source", choices=["refseq", "genbank", "all", "prefer-refseq", "prefer-genbank"],
-                   help="default: prefer-refseq for --taxon/--inventory, all for accession lists")
+    f.add_argument("-s", "--source", choices=["refseq", "genbank", "all", "prefer-refseq", "prefer-genbank"],
+                   help="default: prefer-refseq for taxon/inventory, all for accession lists")
     f.add_argument("--versions", choices=["latest", "all"],
-                   help="default: latest for --taxon/--inventory, all (= exactly as listed) for accession lists")
-    f.add_argument("--assembly-level", help="comma list: complete,chromosome,scaffold,contig")
+                   help="default: latest for taxon/inventory, all (= exactly as listed) for accession lists")
+    f.add_argument("-l", "--assembly-level", help="comma list: complete,chromosome,scaffold,contig "
+                                                  "(also 'complete genome', 'all')")
     f.add_argument("--refseq-category", help="reference (= RefSeq 'reference genome') or na")
     for x in ("atypical", "mag", "contaminated", "alternate", "mito-only", "ani-failed"):
         f.add_argument(f"--exclude-{x}", action="store_true")
@@ -742,7 +800,8 @@ def build_parser():
     f.add_argument("--species", help="names (comma list or @file); exact name or name + infraspecific part")
     f.add_argument("--exclude-species")
     f.add_argument("--fuzzy-names", action="store_true", help="species names match as substrings")
-    f.add_argument("--taxids", help="taxids (comma or @file); matches the taxid or any ancestor")
+    f.add_argument("-g", "--genus", help="genera (comma list or @file), exact genus; with --fuzzy-names substring")
+    f.add_argument("-T", "--taxids", help="taxids (comma or @file); matches the taxid or any ancestor")
     f.add_argument("--exclude-taxids")
     f.add_argument("--exclude-accessions", help="accessions (comma or @file); unversioned = all versions; "
                                                 "the GCA/GCF twin is excluded too")
@@ -756,7 +815,7 @@ def build_parser():
                    help="also pass --source refseq/genbank, --exclude-atypical and --exclude-mag to the Datasets "
                         "query (smaller download for huge taxa; those records then miss from filter_reasons.tsv)")
     o = p.add_argument_group("files")
-    o.add_argument("--include", "--formats", dest="include", default="genome,gff3,gbff,summary",
+    o.add_argument("-F", "-f", "--include", "--formats", dest="include", default="genome,gff3,gbff,summary",
                    help=f"comma list of {','.join(dlcore.FORMATS)} (gff = gff3); default genome,gff3,gbff,summary")
     o.add_argument("--gzip", action="store_true", help="gzip the collected files")
     o.add_argument("--layout", choices=["flat", "by-assembly", "by-format"])
@@ -771,12 +830,14 @@ def build_parser():
     d.add_argument("--datasets", help="path of the datasets binary")
     d.add_argument("--ncbi_datasets_env", default="ncbi_datasets", help="conda env holding datasets (v9.3)")
     d.add_argument("--dehydrated", action="store_true", help="dehydrated package + rehydrate (large batches)")
-    d.add_argument("--threads", "--max_tasks", dest="threads", type=int, default=3)
-    d.add_argument("--retries", type=int, default=3, help="attempts per assembly")
+    d.add_argument("-j", "--threads", dest="threads", type=int, default=3)
+    d.add_argument("--max_tasks", dest="threads", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    d.add_argument("-r", "--retries", type=int, default=3, help="attempts per assembly")
     d.add_argument("--retry-wait", type=float, default=5, help="seconds, doubled per attempt (max 60)")
     d.add_argument("--auto_retry", action="store_true", help="v9.3: add --max_auto_retries attempts")
     d.add_argument("--max_auto_retries", type=int, default=5)
-    d.add_argument("--work-dir", "--input2_extract", dest="work_dir", help="zips / extraction (default <out>/_work)")
+    d.add_argument("--work-dir", dest="work_dir", help="zips / extraction (default <out>/_work)")
+    d.add_argument("--input2_extract", dest="work_dir", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     d.add_argument("--keep-work", action="store_true", help="keep zips / extracted packages")
     d.add_argument("--remove_zip", action="store_true", help="v9.3 compatibility (zips are removed by default)")
     d.add_argument("--suffix2_unzip_results", default="_extracted")
@@ -789,12 +850,20 @@ def build_parser():
     d.add_argument("--on-superseded", choices=["keep", "move"], default="keep",
                    help="files of a replaced version: keep in place (default) or move to <out>/_superseded/")
     d.add_argument("--verify-existing", action="store_true", help="re-check md5 of files already downloaded")
-    d.add_argument("--dry-run", action="store_true", help="select and plan only, download nothing")
-    d.add_argument("--allow-proxy", action="store_true", help="use proxy variables (default: always direct)")
+    d.add_argument("-n", "--dry-run", action="store_true", help="select and plan only, download nothing")
+    d.add_argument("--ncbi-proxy", choices=["auto", "direct", "env"], default="direct",
+                   help="direct (default): proxy variables ignored everywhere; auto: metadata queries try direct, then "
+                        "the environment proxy (WARNING), file downloads always direct; env: proxy for both")
+    d.add_argument("--allow-proxy", dest="ncbi_proxy", action="store_const", const="env", default=argparse.SUPPRESS,
+                   help=argparse.SUPPRESS)
     d.add_argument("--direct-check", action="store_true", help="run 'direct-download check' first; exit 4 if it fails")
     d.add_argument("--api-key", default=os.environ.get("NCBI_API_KEY"), help="else $NCBI_API_KEY")
     d.add_argument("--email", default=os.environ.get("NCBI_EMAIL"))
     p.add_argument("--version", action="version", version=__version__)
+    if not full:     # short -h lists 15 options; --help-all (full=True) lists everything
+        for act in p._actions:
+            if act.dest not in SHORT_HELP and act.dest != "help":
+                act.help = argparse.SUPPRESS
     return p
 
 
@@ -812,7 +881,7 @@ def filters_from_args(a, opener=open):
         min_checkm_completeness=dlcore.parse_fraction(a.min_checkm_completeness),
         max_checkm_contamination=dlcore.parse_fraction(a.max_checkm_contamination),
         annotated=a.annotated, species=lst(a.species), exclude_species=lst(a.exclude_species),
-        fuzzy_names=a.fuzzy_names, taxids=lst(a.taxids), exclude_taxids=lst(a.exclude_taxids),
+        genus=lst(a.genus), fuzzy_names=a.fuzzy_names, taxids=lst(a.taxids), exclude_taxids=lst(a.exclude_taxids),
         exclude_accessions=lst(a.exclude_accessions), if_missing=a.if_missing,
         require_data=lst(a.require_data), same_sample_mito=a.same_sample_mito, where=a.where or (),
         max_per_species=1 if a.best_per_species else a.max_per_species, max_per_genus=a.max_per_genus)
@@ -820,9 +889,26 @@ def filters_from_args(a, opener=open):
 
 def normalise_args(a):
     """Input checks and v9.3 defaults. Raises UsageError."""
+    a.allow_proxy = a.ncbi_proxy == "env"          # proxy for file downloads only with 'env'; 'auto' = metadata only
+    a.auto_inventory = None
+    if a.taxon_pos and a.taxon_opt and a.taxon_pos != a.taxon_opt:
+        raise UsageError(f"TAXON {a.taxon_pos!r} and -t {a.taxon_opt!r} differ")
+    a.taxon = a.taxon_pos or a.taxon_opt
+    if a.taxon and (a.inputfile or a.accessions):
+        raise UsageError("a TAXON cannot be combined with -i/--accessions (TAXON is not a project name here)")
+    if a.taxon and os.path.isfile(a.taxon):
+        raise UsageError(f"{a.taxon!r} is a file: use -i {a.taxon} for an accession list")
     n_in = sum(bool(x) for x in (a.taxon, a.inputfile or a.accessions, a.inventory))
     if n_in != 1:
-        raise UsageError("give exactly one input: --taxon, -i/--inputfile (or --accessions), or --inventory")
+        raise UsageError("give exactly one input: TAXON (or -t), -i/--inputfile (or --accessions), or --inventory")
+    if a.out is None:
+        base = a.taxon or Path(a.inputfile or a.inventory or "accessions").stem
+        a.out = re.sub(r"[^\w.\-]+", "_", base.strip()).strip("_") + "_genomes"
+    if a.taxon and not a.no_inventory:       # an inventory of this taxon in the cwd narrows the run to its rows
+        tx = re.sub(r"[^\w.\-]+", "_", a.taxon.strip())
+        cand = Path(f"{tx}_genome_inventory") / f"{tx}_assemblies.tsv"
+        if cand.is_file():
+            a.auto_inventory, a.inventory, a.taxon = str(cand), str(cand), None
     if a.inputfile and a.accessions:
         raise UsageError("give -i/--inputfile or --accessions, not both")
     a.input_kind = "taxon" if a.taxon else "inventory" if a.inventory else "accessions"
@@ -867,7 +953,24 @@ def normalise_args(a):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if "--help-all" in argv:
+        build_parser(full=True).print_help()
+        return 0
     p = build_parser()
+    preset = None
+    for i, tok in enumerate(argv):          # preset values become defaults; flags given explicitly still win
+        if tok == "--preset" and i + 1 < len(argv):
+            preset = argv[i + 1]
+        elif tok.startswith("--preset="):
+            preset = tok.split("=", 1)[1]
+    if preset == "list":
+        print("presets (explicit flags override a preset's value):\n" + preset_table())
+        return 0
+    if preset in PRESETS:
+        p.set_defaults(**preset_defaults(preset))
+    else:
+        preset = None
     a = p.parse_args(argv)
     try:
         normalise_args(a)
@@ -876,17 +979,24 @@ def main(argv=None):
         log(f"usage error: {e}")
         return EXIT_USAGE
     out = Path(a.out)
+    if a.auto_inventory:
+        log(f"inventory picked up: {a.auto_inventory} (dated "
+            f"{datetime.date.fromtimestamp(os.path.getmtime(a.auto_inventory))}); --no-inventory to ignore")
+    if preset:
+        log(f"preset {preset}: " + " ".join(PRESETS[preset]) + "  (explicit flags override)")
     out.mkdir(parents=True, exist_ok=True)
     work = Path(a.work_dir) if a.work_dir else (out if a.mode else out / "_work")
     started = now()
     summary = {"tool": "genome_download.py", "version": __version__, "started": started,
                "argv": redact_argv(sys.argv[1:] if argv is None else list(argv)), "out": str(out),
-               "direct": not a.allow_proxy, "engine": a.engine, "dry_run": a.dry_run}
+               "direct": not a.allow_proxy, "ncbi_proxy": a.ncbi_proxy, "engine": a.engine, "dry_run": a.dry_run,
+               "preset": preset, "preset_expanded": " ".join(PRESETS[preset]) if preset else None,
+               "auto_inventory": a.auto_inventory}
 
     # ---- direct connection policy
     present = [k for k in PROXY_VARS if os.environ.get(k)]
     if a.allow_proxy:
-        log("WARNING: --allow-proxy given; downloads may go through " + (", ".join(present) or "no proxy set"))
+        log("WARNING: --ncbi-proxy env; metadata and downloads may go through " + (", ".join(present) or "no proxy set"))
     elif present:
         log(f"direct mode: ignoring {', '.join(sorted(set(k.lower() for k in present)))} for all requests "
             f"(child processes get them removed and NO_PROXY=*)")
@@ -899,7 +1009,13 @@ def main(argv=None):
             return EXIT_DIRECT
         log("direct-download check: " + r.stdout.strip().splitlines()[-1][:200])
     opener = make_opener(a.allow_proxy)
-    cl = Client(a.email, a.api_key, transport=make_transport(opener, a.api_key))
+    if a.ncbi_proxy == "auto":      # metadata only: direct first, environment proxy on connection failure
+        transport = ncbi.fallback_transport(make_transport(make_opener(False), a.api_key),
+                                            make_transport(make_opener(True), a.api_key), log)
+        summary["proxy_fallbacks"] = transport.fallbacks
+    else:
+        transport = make_transport(opener, a.api_key)
+    cl = Client(a.email, a.api_key, transport=transport)
 
     # ---- metadata
     meta = out / "_meta"
