@@ -927,9 +927,24 @@ def main(argv=None):
             got_base = {dlcore.split_acc(x)[1] for x in got}
             not_found = [x for x in accs if x not in got and not (dlcore.split_acc(x)[2] is None
                                                                   and dlcore.split_acc(x)[1] in got_base)]
+            twins = []
+            if a.input_kind == "inventory":
+                # an inventory may list only the GCA of a GCA/GCF pair; fetch the twin so prefer-refseq can act
+                cand = {(row.get("Assembly Paired Assembly Accession") or "").strip() for row in inv.values()}
+                cand |= {(r.get("paired_accession") or "").strip() for r in reps if r.get("accession") in inv}
+                cand = sorted(x for x in cand if dlcore.ACC_RE.match(x) and dlcore.split_acc(x)[2] is not None
+                              and x not in got)
+                if cand:
+                    extra = fetch_accession_reports(cl, cand, all_versions=True)
+                    twins = [x for x in cand if x in {r.get("accession") for r in extra}]
+                    reps += [r for r in extra if r.get("accession") in twins]
+                    got |= set(twins)
+                    missing = [x for x in cand if x not in twins]
+                    log(f"inventory: {len(twins)} paired twin(s) added"
+                        + (f"; {len(missing)} twin(s) not at NCBI, ignored: {missing[:5]}" if missing else ""))
             if a.input_kind == "inventory" or any(dlcore.split_acc(x)[2] is None for x in accs):
                 # inventory and unversioned accessions mean "this assembly": drop versions not asked for
-                want = set(accs)
+                want = set(accs) | set(twins)
                 reps = [r for r in reps if r.get("accession") in want
                         or (dlcore.split_acc(r.get("accession"))[1] in {dlcore.split_acc(x)[1] for x in accs
                                                                         if dlcore.split_acc(x)[2] is None})]
@@ -948,9 +963,11 @@ def main(argv=None):
     recs = [dlcore.make_record(r, tax.get(str((r.get("organism") or {}).get("tax_id", ""))),
                                (inv or {}).get(r.get("accession")) if inv is not None else None) for r in reps]
     if inv is not None:     # GCF twin of an inventory GCA row: give it the same inventory fields
+        inv_twin = {(row.get("Assembly Paired Assembly Accession") or "").strip(): row for row in inv.values()}
+        inv_twin.pop("", None)
         for r in recs:
-            if r["inv"] is None and r["paired"] in inv:
-                r["inv"] = inv[r["paired"]]
+            if r["inv"] is None:
+                r["inv"] = inv[r["paired"]] if r["paired"] in inv else inv_twin.get(r["accession"])
     dlcore.borrow_pair_busco(recs)
     try:
         sel, dec = dlcore.select(recs, F)
