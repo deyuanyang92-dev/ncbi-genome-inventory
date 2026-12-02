@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <title>ncbi-genome-inventory</title>
+  <circle cx="60" cy="60" r="56" fill="#0f172a"/>
+  <!-- double helix: two phase-shifted sine strands with rungs -->
+  <g fill="none" stroke-width="6" stroke-linecap="round">
+    <path d="M30,60 C38,24 52,24 60,60 S82,96 90,60" stroke="#3b82f6" transform="rotate(-90 60 60)"/>
+    <path d="M30,60 C38,96 52,96 60,60 S82,24 90,60" stroke="#10b981" transform="rotate(-90 60 60)"/>
+  </g>
+  <g stroke="#e2e8f0" stroke-width="3.5" stroke-linecap="round">
+    <line x1="52" y1="33" x2="68" y2="33"/>
+    <line x1="42" y1="47" x2="78" y2="47"/>
+    <line x1="42" y1="73" x2="78" y2="73"/>
+    <line x1="52" y1="87" x2="68" y2="87"/>
+  </g>
+  <circle cx="60" cy="60" r="7" fill="#f59e0b"/>
+</svg>

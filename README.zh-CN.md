@@ -1,8 +1,36 @@
-# ncbi-genome-inventory（中文说明）
+<p align="center">
+  <img src="docs/images/logo.svg" width="104" alt="ncbi-genome-inventory 图标">
+</p>
 
-**一条命令整理某个类群在 NCBI 的全部全基因组：每个组装用了哪些原始数据、同一样品的线粒体、分类阶元，以及哪些物种正在测序。**
+<h1 align="center">ncbi-genome-inventory</h1>
 
-[English README](README.md)
+<p align="center">
+  <b>一条命令整理某个类群在 NCBI 的全部全基因组：每个组装用了哪些原始数据、同一样品的线粒体、分类阶元，以及哪些物种正在测序。</b><br>
+  另可批量找线粒体基因组和参考线粒体、按条件下载基因组，并提供本地网页界面。只用 Python 标准库。
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-%E2%89%A53.8-3776ab?logo=python&logoColor=white" alt="Python ≥3.8">
+  <img src="https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen" alt="无第三方依赖">
+  <img src="https://img.shields.io/badge/data-NCBI%20%C2%B7%20ENA%20%C2%B7%20GoaT%20%C2%B7%20WoRMS-0b6bcb" alt="数据来源 NCBI、ENA、GoaT、WoRMS">
+  <img src="https://img.shields.io/badge/license-not%20chosen%20yet-lightgrey" alt="尚未选定许可证">
+</p>
+
+<p align="center">
+  <a href="#安装"><b>安装</b></a> ·
+  <a href="#快速上手"><b>快速上手</b></a> ·
+  <a href="#功能一览">功能</a> ·
+  <a href="#线粒体基因组模式">线粒体模式</a> ·
+  <a href="#下载基因组genome_downloadpy">下载基因组</a> ·
+  <a href="#输出文件">输出</a> ·
+  <a href="#工作原理">工作原理</a> ·
+  <a href="#局限">局限</a> ·
+  <a href="README.md">English</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/pipeline.zh-CN.svg" width="100%" alt="流程：类群名（或 taxid）经 NCBI Datasets、Entrez/SRA、ENA、GoaT、WoRMS 查询后分为四路——基因组盘点、线粒体（mito / refs）、基因组下载、本地网页——输出 xlsx、TSV、FASTA、GenBank 和 manifest.json。">
+</p>
 
 以前要手工完成的流程：在 NCBI Datasets 网页勾选导出组装表，逐个 BioProject 去 SRA 查原始数据，判断哪些是 HiFi、哪些是 Hi-C，再找线粒体、到 WoRMS 匹配学名，最后在 Excel 里合并。本工具把这些步骤合成一条命令。下文所有示例都是 **环节动物门（Annelida）** 的真实运行结果（2026-10-28）。
 
@@ -15,6 +43,7 @@
 - [快速上手](#快速上手)
 - [使用方法](#使用方法)：命令行、网页版、更新
 - [每个功能能得到什么（环节动物实例）](#每个功能能得到什么环节动物实例)
+- [线粒体基因组模式](#线粒体基因组模式)：`mito`、`refs`
 - [下载基因组（genome_download.py）](#下载基因组genome_downloadpy)
 - [输出文件](#输出文件)
 - [工作原理](#工作原理)
@@ -23,6 +52,10 @@
 
 ## 功能一览
 
+按用途分四组。组 A 的 1–9 号与下文「每个功能能得到什么」的小节编号一致。
+
+**A. 基因组盘点**（`genome_inventory.py <类群>`）
+
 | # | 功能 | 解决的问题 |
 |---|---|---|
 | 1 | **组装总表**：前 41 列与 NCBI Datasets 网页导出完全一致 | 这个类群有哪些基因组，质量如何？ |
@@ -30,10 +63,30 @@
 | 3 | **每个组装的原始数据**：HiFi、CLR、ONT、Hi-C、短读长 WGS、10x、RNA-seq、Iso-Seq，给出 run 号和数据量 | 这个基因组是用什么数据组装的？ |
 | 4 | **是否同一标本**：在提交者登记了相关信息时，根据 ENA 样本关系和 ToLID 判断 | 能判断时，Hi-C、RNA-seq 是否来自组装用的同一个标本？ |
 | 5 | **每个组装一个线粒体，优先同一样品**；同名替代会醒目标注 | 这个基因组对应的线粒体是哪条？ |
-| 6 | **正在测序的物种**（GoaT）：尚无 NCBI 组装的物种及其测序项目 | 这个类群接下来会出哪些基因组？ |
+| 6 | **正在测序的物种**（GoaT）：尚无 NCBI 组装的物种及其测序项目；连不上 GoaT 时标 FAILED，不写 0 | 这个类群接下来会出哪些基因组？ |
 | 7 | **三个数据源交叉核对**（NCBI Datasets、Entrez、GoaT）+ QC 表 | 有没有遗漏或不一致？ |
-| 8 | **增量更新** + 变更报告 | 和上次相比有什么新变化？ |
-| 9 | **本地网页界面**：搜索、筛选、下载 | — |
+| 8 | **增量更新** + 变更报告；缓存支持断点续跑 | 和上次相比有什么新变化？ |
+| 9 | **线粒体与转录组配对**：配对分 1–3 级，每个线粒体标一个推荐 run | 想用这个线粒体做参考，该选哪个 RNA run？ |
+
+**B. 线粒体基因组模式**（`mito`、`refs`，详见 [线粒体基因组模式](#线粒体基因组模式)）
+
+| # | 功能 | 解决的问题 |
+|---|---|---|
+| 10 | **`mito`**：每个物种一条完整线粒体基因组，附分类阶元；`--join-sra` 再加公开转录组 run（A 同一个体，B 仅同种） | 这个类群有哪些物种有线粒体，哪些还有转录组？ |
+| 11 | **`refs`**：按 种 > 属 > 科 > 目 > 纲 逐级找近缘参考线粒体，只选 13 个蛋白编码基因注释齐全的记录，并打印遗传密码 | rna2mt 等工具缺种子序列时，用哪条近缘线粒体？ |
+
+**C. 基因组下载**（`genome_download.py`，详见 [下载基因组](#下载基因组genome_downloadpy)）
+
+| # | 功能 | 解决的问题 |
+|---|---|---|
+| 12 | **筛选**：7 个预设（annotated、best、chromosome、mirror、phylo、reference、list）或自定义过滤；输入可以是类群名、盘点表或登录号清单 | 哪些组装值得下载？没选中的为什么被排除？（`-n` 先预览） |
+| 13 | **下载**：基因组、GFF3、蛋白，可连同同一样品的线粒体（`--mito`）；多线程，重跑只下新增，manifest 记录 md5 | 怎样批量、可复现地拿到文件？ |
+
+**D. 本地网页界面**（`webapp.py`）
+
+| # | 功能 | 解决的问题 |
+|---|---|---|
+| 14 | 结果看板、表格搜索与筛选、基因组下载页 | 不想敲命令行参数时，在浏览器里完成以上操作 |
 
 只用 Python 标准库（Python ≥ 3.8）：不需要 pip 安装任何包，也不需要 `datasets`、`edirect`、`kingfisher`。
 

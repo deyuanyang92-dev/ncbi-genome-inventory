@@ -1,14 +1,38 @@
-# ncbi-genome-inventory
+<p align="center">
+  <img src="docs/images/logo.svg" width="104" alt="ncbi-genome-inventory logo">
+</p>
 
-**One command to inventory every NCBI whole-genome assembly of a taxon — with the raw data behind each
-assembly, the mitogenome from the same sample, the taxonomy, and the species still being sequenced.**
+<h1 align="center">ncbi-genome-inventory</h1>
 
-[中文说明 (Chinese)](README.zh-CN.md)
+<p align="center">
+  <b>One command to inventory every NCBI whole-genome assembly of a taxon — with the raw data behind each assembly, the mitogenome from the same sample, the taxonomy, and the species still being sequenced.</b><br>
+  Also finds mitogenomes and reference mitogenomes in bulk, downloads genomes by filter, and ships a local web interface. Python standard library only.
+</p>
 
-Built for taxonomists and comparative genomicists who used to do this by hand: export the NCBI Datasets
-table, look up every BioProject in SRA, guess which reads are HiFi or Hi-C, search for a mitogenome, match
-names in WoRMS, and merge everything in Excel. All examples below are real output for **Annelida**
-(run on 2026-10-28).
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-%E2%89%A53.8-3776ab?logo=python&logoColor=white" alt="Python ≥3.8">
+  <img src="https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-brightgreen" alt="No third-party dependencies">
+  <img src="https://img.shields.io/badge/data-NCBI%20%C2%B7%20ENA%20%C2%B7%20GoaT%20%C2%B7%20WoRMS-0b6bcb" alt="Data from NCBI, ENA, GoaT, WoRMS">
+  <img src="https://img.shields.io/badge/license-not%20chosen%20yet-lightgrey" alt="No license chosen yet">
+</p>
+
+<p align="center">
+  <a href="#installation"><b>Installation</b></a> ·
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#features">Features</a> ·
+  <a href="#mitogenome-modes">Mitogenome modes</a> ·
+  <a href="#download-genomes-genome_downloadpy">Download genomes</a> ·
+  <a href="#output-files">Output</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#limitations">Limitations</a> ·
+  <a href="README.zh-CN.md">中文</a>
+</p>
+
+<p align="center">
+  <img src="docs/images/pipeline.svg" width="100%" alt="Workflow: a taxon name (or taxid) is queried against NCBI Datasets, Entrez/SRA, ENA, GoaT and WoRMS, then split into four branches — genome inventory, mitogenomes (mito / refs), genome download, local web UI — producing xlsx, TSV, FASTA, GenBank and manifest.json.">
+</p>
+
+Built for taxonomists and comparative genomicists who used to do this by hand: export the NCBI Datasets table, look up every BioProject in SRA, guess which reads are HiFi or Hi-C, search for a mitogenome, match names in WoRMS, and merge everything in Excel. All examples below are real output for **Annelida** (run on 2026-10-28).
 
 ![Web interface](docs/web_ui.png)
 
@@ -19,6 +43,7 @@ names in WoRMS, and merge everything in Excel. All examples below are real outpu
 - [Quick start](#quick-start)
 - [Usage](#usage) — command line, web interface, updating
 - [What each feature gives you (Annelida examples)](#what-each-feature-gives-you-annelida-examples)
+- [Mitogenome modes](#mitogenome-modes) — `mito`, `refs`
 - [Download genomes (genome_download.py)](#download-genomes-genome_downloadpy)
 - [Output files](#output-files)
 - [How it works](#how-it-works)
@@ -27,6 +52,10 @@ names in WoRMS, and merge everything in Excel. All examples below are real outpu
 
 ## Features
 
+Four groups. Items 1–9 of group A match the section numbers under "What each feature gives you".
+
+**A. Genome inventory** (`genome_inventory.py <taxon>`)
+
 | # | Feature | Question it answers |
 |---|---|---|
 | 1 | **Assembly table** with the same 41 columns as the NCBI Datasets web export | Which genomes exist for my taxon, and how good are they? |
@@ -34,10 +63,30 @@ names in WoRMS, and merge everything in Excel. All examples below are real outpu
 | 3 | **Raw data per assembly**: HiFi, CLR, ONT, Hi-C, short-read WGS, 10x, RNA-seq, Iso-Seq — run accessions and Gb | Which data were used to build this genome? |
 | 4 | **Same specimen?** for linked runs, where submitters recorded it (ENA sample relations, ToLID) | Is the Hi-C / RNA-seq from the same specimen as the assembly — when that can be known? |
 | 5 | **One mitogenome per assembly, same sample first**; same-name substitutes are flagged | Which mitogenome belongs to this genome? |
-| 6 | **Species being sequenced** (GoaT) that have no NCBI assembly yet, with project names | What is coming next for my taxon? |
+| 6 | **Species being sequenced** (GoaT) that have no NCBI assembly yet, with project names; an unreachable GoaT is reported as FAILED, never as 0 | What is coming next for my taxon? |
 | 7 | **Three sources cross-checked** (NCBI Datasets, Entrez, GoaT) + QC sheet | Is anything missing or inconsistent? |
-| 8 | **Incremental update** + change report | What is new since last time? |
-| 9 | **Local web interface** with search, filter and downloads | — |
+| 8 | **Incremental update** + change report; cached responses allow resuming | What is new since last time? |
+| 9 | **Mitogenome × transcriptome pairs**: pair level 1–3, one recommended run per mitogenome | Which RNA run should go with this mitogenome as a reference? |
+
+**B. Mitogenome modes** (`mito`, `refs`; see [Mitogenome modes](#mitogenome-modes))
+
+| # | Feature | Question it answers |
+|---|---|---|
+| 10 | **`mito`**: one complete mitogenome per species with taxonomy; `--join-sra` adds public transcriptome runs (A same individual, B same species only) | Which species of this taxon have a mitogenome, and which also have RNA data? |
+| 11 | **`refs`**: reference mitogenomes by species > genus > family > order > class fallback; only records annotated with all 13 protein-coding genes; prints the genetic code | Which close relative's mitogenome can seed rna2mt and similar tools? |
+
+**C. Genome download** (`genome_download.py`; see [Download genomes](#download-genomes-genome_downloadpy))
+
+| # | Feature | Question it answers |
+|---|---|---|
+| 12 | **Selection**: 7 presets (annotated, best, chromosome, mirror, phylo, reference, list) or custom filters; input can be a taxon, an inventory table or an accession list | Which assemblies are worth downloading, and why were the others excluded? (`-n` previews first) |
+| 13 | **Download**: genome, GFF3, protein, optionally the same-sample mitogenome (`--mito`); multithreaded, reruns fetch only what is new, the manifest records md5 | How do I fetch the files in bulk, reproducibly? |
+
+**D. Local web interface** (`webapp.py`)
+
+| # | Feature | Question it answers |
+|---|---|---|
+| 14 | Results dashboard, table search and filter, genome download page | Do all of the above from the browser instead of command-line flags |
 
 Standard library only (Python ≥ 3.8): no pip install, no `datasets`, `edirect` or `kingfisher` needed.
 
