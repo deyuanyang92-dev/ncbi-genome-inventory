@@ -98,6 +98,8 @@ python3 genome_inventory.py 类群 [选项]
 | `--all-versions` | 同时列出被替代的旧版本组装（默认只要当前版本） |
 | `--no-worms` | 不做 WoRMS 学名匹配 |
 | `--no-goat` | 不查 GoaT（交叉核对和在测物种） |
+| `--goat-proxy auto\|direct\|env` | GoaT 的连接方式（默认 `auto`：先直连，失败再走环境代理）。连不上 GoaT 时，摘要和 QC 表写 `GoaT FAILED (not checked)`（未核对），不会写成 0 |
+| `--sra-batch N` | 每个 SRA 查询包含的类群数（默认 10）。某批超时（HTTP 408）时自动对半拆分；efetch 某页失败时页长减半重试；完成的批次存在 `<输出目录>/raw/sra_parts/`，重跑时从断点继续 |
 | `--email`、`--api-key` | NCBI 身份（否则读环境变量 `$NCBI_EMAIL`、`$NCBI_API_KEY`） |
 | `--ncbi-proxy direct\|auto\|env` | `direct`（默认）：忽略代理变量；`auto`：先直连，直连失败时才改走环境代理（有 WARNING）；`env`：使用 `http(s)_proxy` |
 
@@ -242,6 +244,36 @@ NCBI Datasets、Entrez `assembly`、GoaT 三个来源的组装名单互相核对
 ### 8. 变更报告
 
 `--update` 之后，**Changes** 表会出现 `new assembly`（新增组装）、`no longer listed`（不再列出）、`field changed | Assembly Level | Scaffold → Chromosome`（字段变化）这类记录；没有变化时会注明。
+
+### 9. 线粒体基因组与转录组配对
+
+`<类群>_mito_rna_pairs.tsv`（表 **Mito_RNA_pairs**）把来自组装本身样品的线粒体基因组，与同一基因组项目的
+RNA-seq、Iso-Seq、ONT RNA run 配对。`pair_level`：1 同一标本；2 同一项目、不同标本；3 同一项目、标本不明。
+SUBSTITUTE（替代）线粒体不参与配对。每个线粒体标出一个 `recommended_run=Y`：先看配对级别，再看 PolyA，
+再看双端，最后看数据量。
+
+## 线粒体基因组模式
+
+```bash
+# 每个物种一条完整线粒体基因组（NC_ 优先，其次环状，再次最长），附 NCBI 分类阶元
+python3 genome_inventory.py mito Annelida -o Annelida_mito
+# 再加每个物种的公开转录组 run：A 同一个体，B 仅同种
+python3 genome_inventory.py mito Annelida -o Annelida_mito --join-sra
+# 给 rna2mt 做种子的近缘参考线粒体：种 > 属 > 科 > 目 > 纲 逐级回退
+python3 genome_inventory.py refs "Perinereis aibuhitensis" -o refs_out -n 3
+python3 genome_inventory.py refs "Perinereis aibuhitensis" -o refs_out --exclude-species "Perinereis aibuhitensis"
+```
+
+- **mito**：nuccore 查询式 `txid<id>[Organism:exp] AND mitochondrion[filter] AND biomol_genomic[PROP] AND
+  10000:60000[SLEN] AND ("complete genome"[Title] OR srcdb_refseq[PROP])`；命中超过 9 999 条时按长度区间拆分。
+  去掉 UNVERIFIED 记录。输出 `<类群>_mitogenome_list.tsv`、`<类群>_mito_sra.tsv`（加 `--join-sra` 时）和 xlsx。
+  选项：`--min-len`、`--max-len`、`--any-title`、`--sra-batch`。
+- **refs**：从最近的阶元开始找；每个物种一条，RefSeq 和更长的优先，不同属交替入选（`--no-diverse-genera` 关闭）。
+  只有 GenBank 文件注释齐 13 个标准蛋白编码基因（`--min-pcg`）且不是 UNVERIFIED 的记录才入选，否则试该物种的下一条。
+  `--exclude-species` 的名称经 NCBI Taxonomy 解析（含异名和下级阶元）。输出 `refs.fasta`、`refs/<登录号>.fasta`、
+  `refs.gb`、`refs.tsv`（`rank_found`、入选理由）和 `refs_candidates.tsv`（每条检查过的记录及落选原因），
+  并打印目标类群的 NCBI 线粒体遗传密码。GenBank 文件缓存在 `<输出目录>/raw/gb/`。选项：`-n`、`--exclude-acc`、`--min-len`（12000）、
+  `--max-len`、`--complete-only`、`--max-rank`（class）、`--taxid`。
 
 ## 下载基因组（genome_download.py）
 

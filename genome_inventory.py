@@ -19,8 +19,10 @@ Standard library only (Python >= 3.8). Optional: NCBI_EMAIL / NCBI_API_KEY envir
 import argparse
 import csv
 import datetime
+import hashlib
 import json
 import math
+import shutil
 import sys
 import urllib.parse
 from collections import defaultdict
@@ -34,6 +36,8 @@ from ncbi import Client, NcbiError, make_transport, resolve_taxid  # noqa: E402
 from xlsx import write_xlsx  # noqa: E402
 
 TAXID_BATCH = 100      # OR clauses per Entrez query
+SRA_BATCH = 10         # taxa per SRA esearch: 100 [Organism:exp] terms time out (HTTP 408) for large clades (#6)
+SRA_RETRIES = 2        # attempts per SRA request before a multi-taxon batch is split or a page is halved
 MITO_MIN, MITO_MAX = 10000, 100000   # nuccore length window treated as (near-)complete mitogenome
 
 
@@ -167,19 +171,63 @@ def fetch_taxonomy(cl, taxids):
     return out
 
 
-def fetch_sra(cl, taxids):
-    """RunInfo + XML text fields for all SRA runs of the given species (incl. lower ranks)."""
+def _sra_batch(cl, term, n_taxa, xml, retries):
+    h = cl.esearch("sra", term, retries=retries)
+    log(f"  SRA: {h['count']} experiments for {n_taxa} taxa")
     rows, fields = [], {}
-    for b in batches(sorted(taxids), TAXID_BATCH):
-        term = " OR ".join(f"txid{t}[Organism:exp]" for t in b)
-        h = cl.esearch("sra", term)
-        log(f"  SRA: {h['count']} experiments for {len(b)} taxa")
-        if not h["count"]:
-            continue
-        for page in cl.efetch_history("sra", h, rettype="runinfo", retmode="text"):
+    if h["count"]:
+        for page in cl.efetch_history("sra", h, rettype="runinfo", retmode="text", min_page=20, retries=retries,
+                                      log=log):
             rows += core.parse_runinfo(page)
-        for page in cl.efetch_history("sra", h, retmode="xml", page=200):
-            fields.update(core.parse_sra_xml(page))
+        if xml:
+            for page in cl.efetch_history("sra", h, retmode="xml", page=200, min_page=10, retries=retries, log=log):
+                fields.update(core.parse_sra_xml(page))
+    return {"runinfo": rows, "xml": fields}
+
+
+def fetch_sra(cl, taxids, batch=None, part_dir=None, extra_term="", xml=True):
+    """RunInfo (+ XML text fields when xml=True) for all SRA runs of the given species (incl. lower ranks).
+
+    Large clades (issues #4, #6): `batch` taxa per esearch (default SRA_BATCH); a multi-taxon batch that fails
+    SRA_RETRIES times (HTTP 408, timeout) is split in halves down to one taxon; an efetch page that fails is retried
+    with half the page size; every finished batch is saved in part_dir, so rerunning skips the finished batches."""
+    part_dir = Path(part_dir) if part_dir else None
+    if part_dir:
+        part_dir.mkdir(parents=True, exist_ok=True)
+    rows, fields = [], {}
+
+    def one(b):
+        term = " OR ".join(f"txid{t}[Organism:exp]" for t in b)
+        if extra_term:
+            term = f"({term}) AND {extra_term}"
+        f = part_dir / f"{hashlib.sha1(term.encode()).hexdigest()[:20]}.json" if part_dir else None
+        if f and f.with_suffix(".split").exists():        # failed before: go straight to its saved halves
+            one(b[:len(b) // 2])
+            one(b[len(b) // 2:])
+            return
+        if f and f.exists():
+            d = json.loads(f.read_text(encoding="utf-8"))
+        else:
+            try:
+                d = _sra_batch(cl, term, len(b), xml, SRA_RETRIES if len(b) > 1 else None)
+            except NcbiError as e:
+                if len(b) == 1:
+                    raise
+                log(f"  SRA batch of {len(b)} taxa failed ({str(e)[-70:]}); splitting it in two")
+                if f:
+                    f.with_suffix(".split").touch()
+                one(b[:len(b) // 2])
+                one(b[len(b) // 2:])
+                return
+            if f:
+                tmp = f.with_suffix(".tmp")
+                tmp.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(f)
+        rows.extend(d["runinfo"])
+        fields.update(d["xml"])
+
+    for b in batches(sorted(taxids), batch or SRA_BATCH):
+        one(b)
     uniq = {r["Run"]: r for r in rows}
     return {"runinfo": list(uniq.values()), "xml": fields}
 
@@ -255,6 +303,29 @@ def fetch_goat(cl, taxid):
     a = q(query=f"tax_tree({taxid})", result="assembly", size=10000, fields="assembly_level")
     t = q(query=f"tax_tree({taxid}) AND tax_rank(species)", result="taxon", size=10000, fields="sequencing_status,long_list")
     return {"assemblies": core.goat_assemblies(a), "species": core.goat_species(t)}
+
+
+def goat_check(cl, cache, taxid, refresh=False):
+    """(goat data, status). A GoaT failure (proxy down, timeout, bad JSON) is reported as 'FAILED (not checked): ..',
+    never as an empty result, so the summary cannot show 0 species for a check that did not run (issue #1)."""
+    try:
+        return cache.get("goat", lambda: fetch_goat(cl, taxid), refresh=refresh), "ok"
+    except (NcbiError, ValueError, KeyError) as e:
+        status = f"FAILED (not checked): {e}"[:300]
+        log(f"WARNING: GoaT {status}")
+        return {}, status
+
+
+def goat_qc(status):
+    if not status.startswith("FAILED"):
+        return []
+    return [("goat", "", "", f"GoaT {status}; cross-check and species in sequencing pipeline were NOT checked "
+             "(try --goat-proxy env/direct)")]
+
+
+def goat_counts(status, pipeline):
+    return {"GoaT": status,
+            "GoaT species in pipeline without NCBI assembly": len(pipeline) if status == "ok" else f"GoaT {status}"}
 
 
 def fetch_worms(cl, names):
@@ -481,7 +552,7 @@ def enrich(asm_rows, sp_rows, runs, sample_info, goat):
     return pipeline, qc
 
 
-def write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, args, counts, pipeline=()):
+def write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, args, counts, pipeline=(), pairs=()):
     date = f"{datetime.date.today():%Y%m%d}"
     head_tax = list(core.RANKS) + ["ncbi_rank"]
     worms_c = ["worms_valid_name", "worms_valid_AphiaID", "worms_status", "worms_match_type",
@@ -533,6 +604,10 @@ def write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, arg
                                              "medium = pre-HiFi instrument; low = inferred (Sequel IIe) or unresolved"),
              ("GoaT", "goat.genomehubs.org: assembly cross-check + species in sequencing pipeline without an NCBI "
                       "assembly (sheet GoaT_pipeline)"),
+             ("Mito_RNA_pairs", "mitogenome from an assembly's own sample x RNA-seq/Iso-Seq/ONT_RNA run linked to "
+                                "that assembly; pair_level " + "; ".join(f"{k} = {v}" for k, v in core.PAIR_LEVELS.items())
+                                + "; SUBSTITUTE mitogenomes never paired; recommended_run: level, then PolyA, "
+                                  "then paired-end, then more bases"),
              *[(k, v) for k, v in counts.items()]]
     prev = out / f"{taxon}_assemblies.tsv"
     if prev.exists():
@@ -549,11 +624,13 @@ def write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, arg
         "Assemblies": (asm_cols, asm_rows), "Species": (sp_cols, sp_rows), "Runs": (run_cols, runs),
         "Mitogenomes": (mito_cols, mito_rows), "QC": (qc_cols, [dict(zip(qc_cols, q)) for q in qc]),
         "Changes": (ch_cols, changes), "GoaT_pipeline": (pl_cols, pipeline),
+        "Mito_RNA_pairs": (core.PAIR_COLS, pairs),
         "Query": (["item", "value"], [list(q) for q in query])})
     for name, cols, rows in (("assemblies", asm_cols, asm_rows), ("species", sp_cols, sp_rows),
                              ("runs", run_cols, runs), ("mitogenomes", mito_cols, mito_rows),
                              ("qc", qc_cols, [dict(zip(qc_cols, q)) for q in qc]),
-                             ("changes", ch_cols, changes), ("goat_pipeline", pl_cols, pipeline)):
+                             ("changes", ch_cols, changes), ("goat_pipeline", pl_cols, pipeline),
+                             ("mito_rna_pairs", core.PAIR_COLS, pairs)):
         with open(out / f"{taxon}_{name}.tsv", "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, cols, delimiter="\t", extrasaction="ignore")
             w.writeheader()
@@ -562,6 +639,10 @@ def write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, arg
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] in ("mito", "refs"):
+        import mitorefs
+        return mitorefs.main(argv)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("taxon", nargs="?", help="taxon name (e.g. Annelida) or NCBI taxid")
     p.add_argument("-t", "--taxon", dest="taxon_opt", metavar="TAXON", help="same as the positional TAXON")
@@ -570,6 +651,10 @@ def main(argv=None):
     p.add_argument("--all-versions", action="store_true", help="include superseded assembly versions")
     p.add_argument("--no-worms", action="store_true", help="skip WoRMS name matching")
     p.add_argument("--no-goat", action="store_true", help="skip the GoaT cross-check")
+    p.add_argument("--goat-proxy", choices=["auto", "direct", "env"], default="auto",
+                   help="GoaT connection: auto (default): direct, then the environment proxy; direct; env")
+    p.add_argument("--sra-batch", type=int, default=SRA_BATCH, metavar="N",
+                   help=f"taxa per SRA query (default {SRA_BATCH}); a batch that times out is split automatically")
     p.add_argument("--update", action="store_true",
                    help="refetch the assembly lists; SRA/mitogenome/taxonomy data only for new species/samples")
     p.add_argument("--refresh", action="store_true", help="ignore all cached raw responses and refetch everything")
@@ -588,6 +673,9 @@ def main(argv=None):
     taxon = args.taxon.strip().replace(" ", "_")
     out = Path(args.out or f"{taxon}_genome_inventory")
     cache = Cache(out / "raw", args.refresh)
+    sra_parts = out / "raw" / "sra_parts"
+    if args.refresh:
+        shutil.rmtree(sra_parts, ignore_errors=True)
     cl = Client(args.email, args.api_key, transport=make_transport(args.ncbi_proxy, log))
     try:
         taxid = args.taxid or cache.get("taxid", lambda: resolve_taxid(cl, args.taxon))
@@ -620,8 +708,9 @@ def main(argv=None):
         log(f"  {sum(1 for v in mito_asm.values() if v)} assemblies contain a mitochondrion; "
             f"{len(scan_err)} could not be scanned")
         log("SRA runs for these taxa ...")
-        sra = cache.get_incremental("sra", asm_taxids, lambda xs: fetch_sra(cl, xs),
+        sra = cache.get_incremental("sra", asm_taxids, lambda xs: fetch_sra(cl, xs, args.sra_batch, sra_parts),
                                     lambda a, b: {"runinfo": a["runinfo"] + b["runinfo"], "xml": {**a["xml"], **b["xml"]}})
+        shutil.rmtree(sra_parts, ignore_errors=True)       # merged into raw/sra.json
         log(f"  {len(sra['runinfo'])} runs")
         run_taxids = {core.norm_taxid(r.get("TaxID")) for r in sra["runinfo"]} - {""}
         tax = cache.get_incremental("taxonomy", set(asm_taxids) | run_taxids, lambda xs: fetch_taxonomy(cl, xs),
@@ -653,18 +742,19 @@ def main(argv=None):
     except NcbiError as e:
         log(f"FAILED: {e}\n  rerun the same command to resume from {out / 'raw'}")
         return 1
-    goat = {}
+    goat, goat_status = {}, "skipped (--no-goat)"
     if not args.no_goat:
-        try:
-            goat = cache.get("goat", lambda: fetch_goat(cl, taxid), refresh=args.update)
-        except (NcbiError, ValueError, KeyError) as e:
-            log(f"GoaT skipped: {e}"[:200])
+        gcl = Client(args.email, args.api_key, transport=make_transport(args.goat_proxy, log))
+        goat, goat_status = goat_check(gcl, cache, taxid, args.update)
 
     asm_rows, sp_rows, runs, mito_rows, qc = build(args.taxon, taxid, reps, mito_asm, tax, sra, bp_parents,
                                                    mitos, worms, args, entrez, set(only_entrez))
     qc += core.crosscheck(asm_rows, entrez)
     pipeline, qc_goat = enrich(asm_rows, sp_rows, runs, sample_info, goat)
     qc += qc_goat
+    qc += goat_qc(goat_status)
+    pairs = core.mito_rna_pairs(asm_rows, runs, mito_rows, core.sample_graph(sample_info.get("relations", {})),
+                                sample_info.get("attrs", {}))
     qc += [("assembly", acc, "", f"sequence list not scanned for a mitochondrion ({msg}); rerun to retry")
            for acc, msg in sorted(scan_err.items())]
     counts = {
@@ -672,8 +762,10 @@ def main(argv=None):
         "SRA runs of these taxa": len({r["Run"] for r in runs}),
         "runs linked to an assembly": len({r["Run"] for r in runs if r["linked_assemblies_derived"]}),
         "mitochondrial records": len(mito_rows), "QC items": len(qc),
-        "GoaT species in pipeline without NCBI assembly": len(pipeline)}
-    xlsx = write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, args, counts, pipeline)
+        "mitogenome x RNA run pairs (same project)": f"{len(pairs)} ({len({p['mito_accession'] for p in pairs})} "
+                                                     "mitogenomes)",
+        **goat_counts(goat_status, pipeline)}
+    xlsx = write_outputs(out, taxon, taxid, asm_rows, sp_rows, runs, mito_rows, qc, args, counts, pipeline, pairs)
     types = defaultdict(int)
     for a in asm_rows:
         for c in filter(None, a["data_types_derived"].split("+")):

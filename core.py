@@ -106,6 +106,11 @@ def parse_taxonomy_xml(xml):
             if rank in RANKS:
                 r[rank] = x.findtext("ScientificName", "")
         r["ancestors"] = ancestors
+        r["lineage_ex"] = [[x.findtext("TaxId", ""), x.findtext("Rank", ""), x.findtext("ScientificName", "")]
+                           for x in t.findall("LineageEx/Taxon")]
+        r["name"] = t.findtext("ScientificName", "")
+        r["mito_gcode"] = t.findtext("MitoGeneticCode/MGCId", "")
+        r["mito_gcode_name"] = t.findtext("MitoGeneticCode/MGCName", "")
         tid = t.findtext("TaxId", "")
         out[tid] = r
         for aka in t.findall("AkaTaxIds/TaxId"):
@@ -586,6 +591,75 @@ def specimen_evidence(run_bs, asm_bs, graph, attrs):
     if t1 and t2:
         return "same specimen: same ToLID" if t1 == t2 else f"different specimen: ToLID {t1} vs {t2}"
     return "unknown"
+
+
+RNA_CATEGORIES = ("RNA-seq", "Iso-Seq", "ONT_RNA")
+PAIR_LEVELS = {1: "same specimen", 2: "same project, different specimen", 3: "same project, specimen unknown"}
+PAIR_COLS = ["pair_level", "pair_level_label", "recommended_run", "mito_accession", "mito_length", "mito_biosample",
+             "mito_relation", "assembly_accession", "organism_name", "species_tax_id", "Run", "Experiment",
+             "run_BioProject", "run_BioSample", "category_derived", "link_derived", "specimen_derived",
+             "LibrarySelection", "LibraryLayout", "Platform", "bases_Gb", "spots", "tissue"]
+
+
+def _polya(sel):
+    return str(sel).strip().lower() in ("polya", "oligo-dt")
+
+
+def pair_rank(p):
+    """Recommended run order for one mitogenome: pair level, then PolyA (3' ends visible), then paired-end,
+    then more bases."""
+    return (p["pair_level"], not _polya(p["LibrarySelection"]), p["LibraryLayout"] != "PAIRED", -num(p["bases_Gb"]))
+
+
+def mito_rna_pairs(asm_rows, runs, mito_rows, graph, attrs):
+    """Mitogenome x transcriptome pairs from the same genome project (issue #2), one row per (mitogenome, run).
+
+    A mitogenome takes part when it comes from an assembly's own sample (in_assembly / same_biosample /
+    linked_run_biosample of choose_mito); SUBSTITUTE mitogenomes are never paired. Runs: RNA-seq / Iso-Seq / ONT_RNA
+    runs linked to that assembly (BioSample / BioProject / sibling project). pair_level compares the run's BioSample
+    with the mitogenome's: 1 same specimen, 2 different specimen (e.g. different ToLID), 3 specimen unknown.
+    One run per mitogenome is marked recommended_run=Y (see pair_rank)."""
+    mito_by = {_base(m["accession"]): m for m in mito_rows}
+    rna_by_asm = {}
+    for r in runs:
+        if r.get("category_derived") not in RNA_CATEGORIES:
+            continue
+        for item in filter(None, r.get("linked_assemblies_derived", "").split(";")):
+            acc, link = item.rsplit(":", 1)
+            rna_by_asm.setdefault(acc, []).append((r, link))
+    best = {}
+    for a in asm_rows:
+        acc = a["assembly_accession"]
+        if acc not in rna_by_asm:
+            continue
+        for lev in ("in_assembly", "same_biosample", "linked_run_biosample"):
+            for m_acc in (a.get("_levels") or {}).get(lev, []):
+                m = mito_by.get(_base(m_acc), {})
+                m_bs = m.get("biosample") or (a.get("biosample", "") if lev != "linked_run_biosample" else "")
+                for r, link in rna_by_asm[acc]:
+                    ev = specimen_evidence(r.get("BioSample", ""), m_bs, graph, attrs)
+                    level = 1 if ev.startswith("same") else 2 if ev.startswith("different") else 3
+                    key = (_base(m_acc), r["Run"])
+                    if key in best and best[key]["pair_level"] <= level:
+                        continue
+                    best[key] = {
+                        "pair_level": level, "pair_level_label": PAIR_LEVELS[level], "recommended_run": "",
+                        "mito_accession": m_acc, "mito_length": m.get("length", ""), "mito_biosample": m_bs,
+                        "mito_relation": f"{lev}:{acc}", "assembly_accession": acc,
+                        "organism_name": a.get("organism_name", ""), "species_tax_id": a.get("tax_id", ""),
+                        "Run": r["Run"], "Experiment": r.get("Experiment", ""),
+                        "run_BioProject": r.get("BioProject", ""), "run_BioSample": r.get("BioSample", ""),
+                        "category_derived": r.get("category_derived", ""), "link_derived": link,
+                        "specimen_derived": ev, "LibrarySelection": r.get("LibrarySelection", ""),
+                        "LibraryLayout": r.get("LibraryLayout", ""), "Platform": r.get("Platform", ""),
+                        "bases_Gb": r.get("bases_Gb", ""), "spots": r.get("spots", ""), "tissue": r.get("tissue", "")}
+    rows = sorted(best.values(), key=lambda p: (p["organism_name"], p["mito_accession"], pair_rank(p), p["Run"]))
+    seen = set()
+    for p in rows:
+        if p["mito_accession"] not in seen:
+            p["recommended_run"] = "Y"
+            seen.add(p["mito_accession"])
+    return rows
 
 
 def category_confidence(rule):

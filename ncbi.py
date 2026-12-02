@@ -114,9 +114,10 @@ class Client:
         self.gap = 0.11 if self.api_key else 0.35
 
     # ---------- generic ----------
-    def _get(self, url, data=None, expect=None, gap=None):
+    def _get(self, url, data=None, expect=None, gap=None, retries=None):
         last = None
-        for i in range(self.retries):
+        retries = retries or self.retries
+        for i in range(retries):
             self.sleep(self.gap if gap is None else gap)
             try:
                 body = self.transport(url, data) if data else self.transport(url)
@@ -128,12 +129,12 @@ class Client:
                 if getattr(e, "code", None) == 204:      # WoRMS: no content = no match
                     return ""
                 last = f"{type(e).__name__}: {e}"
-            if i < self.retries - 1:
+            if i < retries - 1:
                 self.sleep(2 ** i)
-        raise NcbiError(f"{url[:120]} failed {self.retries}x: {last}")
+        raise NcbiError(f"{url[:120]} failed {retries}x: {last}")
 
     # ---------- E-utilities ----------
-    def eutils(self, endpoint, params, expect=None):
+    def eutils(self, endpoint, params, expect=None, retries=None):
         p = {k: v for k, v in params.items() if v not in (None, "")}
         p["tool"] = "ncbi_genome_inventory"
         if self.email:
@@ -143,22 +144,36 @@ class Client:
         query = urllib.parse.urlencode(p)
         # long terms (hundreds of OR clauses) must be POSTed, otherwise HTTP 414
         if len(query) > 1500:
-            return self._get(EUTILS + endpoint, data=query.encode(), expect=expect)
-        return self._get(EUTILS + endpoint + "?" + query, expect=expect)
+            return self._get(EUTILS + endpoint, data=query.encode(), expect=expect, retries=retries)
+        return self._get(EUTILS + endpoint + "?" + query, expect=expect, retries=retries)
 
-    def esearch(self, db, term, retmax=0):
+    def esearch(self, db, term, retmax=0, retries=None):
         body = self.eutils("esearch.fcgi", {"db": db, "term": term, "usehistory": "y",
-                                            "retmax": retmax, "retmode": "json"}, expect="json")
+                                            "retmax": retmax, "retmode": "json"}, expect="json", retries=retries)
         r = json.loads(body)["esearchresult"]
         return {"count": int(r.get("count", 0)), "webenv": r.get("webenv", ""),
                 "query_key": r.get("querykey", ""), "ids": r.get("idlist", [])}
 
-    def efetch_history(self, db, hist, rettype="", retmode="xml", page=500):
+    def efetch_history(self, db, hist, rettype="", retmode="xml", page=500, min_page=None, retries=None, log=None):
+        """Yield efetch pages of a history query. min_page: adaptive mode - a page that keeps failing (e.g. HTTP 408
+        for a large SRA page) is retried with half the page size, down to min_page, from the same retstart."""
         expect = "runinfo" if rettype == "runinfo" else "xml" if retmode == "xml" else None
-        for start in range(0, hist["count"], page):
-            yield self.eutils("efetch.fcgi", {"db": db, "WebEnv": hist["webenv"], "query_key": hist["query_key"],
-                                              "retstart": start, "retmax": page,
-                                              "rettype": rettype, "retmode": retmode}, expect=expect)
+        start = 0
+        while start < hist["count"]:
+            try:
+                body = self.eutils("efetch.fcgi", {"db": db, "WebEnv": hist["webenv"], "query_key": hist["query_key"],
+                                                   "retstart": start, "retmax": page,
+                                                   "rettype": rettype, "retmode": retmode}, expect=expect,
+                                   retries=retries)
+            except NcbiError as e:
+                if not min_page or page <= min_page:
+                    raise
+                page = max(min_page, page // 2)
+                if log:
+                    log(f"  efetch page failed ({str(e)[-60:]}); retrying with page size {page}")
+                continue
+            yield body
+            start += page
 
     def esummary_history(self, db, hist, page=400):
         for start in range(0, hist["count"], page):

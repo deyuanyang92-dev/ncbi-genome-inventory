@@ -104,6 +104,8 @@ python3 genome_inventory.py TAXON [options]
 | `--all-versions` | also list superseded assembly versions (default: current versions only) |
 | `--no-worms` | skip WoRMS name matching |
 | `--no-goat` | skip GoaT (cross-check and species being sequenced) |
+| `--goat-proxy auto\|direct\|env` | GoaT connection (default `auto`: direct, then the environment proxy). When GoaT cannot be reached the summary and the QC sheet say `GoaT FAILED (not checked)`, never 0 |
+| `--sra-batch N` | taxa per SRA query (default 10). A batch that times out (HTTP 408) is split in halves, a failing efetch page is retried with half the page size, and finished batches are kept in `<out>/raw/sra_parts/` so a rerun resumes |
 | `--email`, `--api-key` | NCBI identity (otherwise `$NCBI_EMAIL`, `$NCBI_API_KEY`) |
 | `--ncbi-proxy direct\|auto\|env` | `direct` (default): proxy variables ignored; `auto`: direct first, the environment proxy only when the direct connection fails (WARNING); `env`: use `http(s)_proxy` |
 
@@ -274,6 +276,38 @@ Entrez, GoaT's 250 all included). Examples from the **QC** sheet:
 
 After `--update`, the **Changes** sheet has rows such as `new assembly`, `no longer listed`, or
 `field changed | Assembly Level | Scaffold → Chromosome`; when nothing changed it says so.
+
+### 9. Mitogenome x transcriptome pairs
+
+`<taxon>_mito_rna_pairs.tsv` (sheet **Mito_RNA_pairs**) pairs each mitogenome that comes from an assembly's own
+sample with the RNA-seq / Iso-Seq / ONT RNA runs of the same genome project. `pair_level`: 1 same specimen,
+2 same project but a different specimen, 3 same project, specimen unknown. SUBSTITUTE mitogenomes are never paired.
+One run per mitogenome is marked `recommended_run=Y`: best level, then PolyA, then paired-end, then most bases.
+
+## Mitogenome modes
+
+```bash
+# one complete mitogenome per species (RefSeq NC_ first, then circular, then longest), with NCBI lineage
+python3 genome_inventory.py mito Annelida -o Annelida_mito
+# + public transcriptomic runs of each species: pair A = same individual, B = same species only
+python3 genome_inventory.py mito Annelida -o Annelida_mito --join-sra
+# close-relative reference mitogenomes for rna2mt seeding: species > genus > family > order > class
+python3 genome_inventory.py refs "Perinereis aibuhitensis" -o refs_out -n 3
+python3 genome_inventory.py refs "Perinereis aibuhitensis" -o refs_out --exclude-species "Perinereis aibuhitensis"
+```
+
+- **mito**: nuccore query `txid<id>[Organism:exp] AND mitochondrion[filter] AND biomol_genomic[PROP] AND
+  10000:60000[SLEN] AND ("complete genome"[Title] OR srcdb_refseq[PROP])`; a query over 9 999 hits is split by length.
+  UNVERIFIED records are dropped. Outputs `<taxon>_mitogenome_list.tsv`, `<taxon>_mito_sra.tsv` (with `--join-sra`)
+  and an xlsx. Options: `--min-len`, `--max-len`, `--any-title`, `--sra-batch`.
+- **refs**: nearest rank first; per species one record, RefSeq and longer first, genera interleaved
+  (`--no-diverse-genera` to turn off). A record is used only when its GenBank file annotates all 13 standard
+  protein-coding genes (`--min-pcg`) and is not UNVERIFIED; otherwise the next record of that species is tried.
+  `--exclude-species` names are resolved through NCBI Taxonomy (synonyms and lower ranks included).
+  Outputs `refs.fasta`, `refs/<accession>.fasta`, `refs.gb`, `refs.tsv` (`rank_found`, why chosen) and
+  `refs_candidates.tsv` (every record checked, with the reason it was rejected); prints the NCBI mitochondrial
+  genetic code of the target. GenBank files are cached in `<out>/raw/gb/`. Options: `-n`, `--exclude-acc`, `--min-len` (12000),
+  `--max-len`, `--complete-only`, `--max-rank` (class), `--taxid`.
 
 ## Download genomes (genome_download.py)
 
