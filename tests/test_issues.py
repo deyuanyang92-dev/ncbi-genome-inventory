@@ -1,6 +1,7 @@
 """Offline tests of the fixes for GitHub issues #1-#6 (GoaT failure, mito-RNA pairs, mito list, SRA 408, refs)."""
 import importlib.util
 import json
+import os
 import re
 import sys
 import urllib.parse
@@ -330,21 +331,88 @@ def test_refs_rank_fallback_exclusions_and_outputs(fake, tmp_path, capsys):
     assert fake.gb_calls == calls
 
 
+def _load_rna2mt_io():
+    """Return rna2mt's ``_io`` module, or None when it cannot be used.
+
+    The location comes from ``RNA2MT_DIR`` when set (a directory containing
+    ``rna2mt/_io.py`` or a path to ``_io.py`` itself); otherwise an installed
+    ``rna2mt`` package is tried.  Unreadable paths and permission errors count
+    as "not available" so callers skip instead of erroring.
+    """
+    base = os.environ.get("RNA2MT_DIR", "").strip()
+    if base:
+        p = Path(base)
+        try:
+            if p.is_dir():
+                p = p / "rna2mt" / "_io.py"
+            if not p.exists():
+                return None
+            spec = importlib.util.spec_from_file_location("rna2mt_io", p)
+            if spec is None or spec.loader is None:
+                return None
+            io_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(io_mod)
+            return io_mod
+        except (OSError, ImportError):
+            return None
+    try:
+        import rna2mt._io as io_mod  # type: ignore[import-not-found]
+        return io_mod
+    except ImportError:
+        return None
+
+
 def test_refs_fasta_readable_by_rna2mt(fake, tmp_path):
     assert gi.main(["refs", "Perinereis aibuhitensis", "-o", str(tmp_path), "-n", "3"]) == 0
     names = [ln[1:].split()[0] for ln in (tmp_path / "refs.fasta").read_text().splitlines() if ln.startswith(">")]
     assert names == ["MT100.1", "NC_101.1", "MT103.1"]          # species level first, then genus (RefSeq first)
-    p = Path("/root/github/rna2mt/rna2mt/_io.py")
-    if not p.exists():
-        pytest.skip("rna2mt not installed")
-    spec = importlib.util.spec_from_file_location("rna2mt_io", p)
-    io_mod = importlib.util.module_from_spec(spec)
-    try:
-        spec.loader.exec_module(io_mod)
-    except ImportError:
-        pytest.skip("rna2mt _io has package-relative imports")
+    io_mod = _load_rna2mt_io()
+    if io_mod is None:
+        pytest.skip("rna2mt not installed or not readable (set RNA2MT_DIR)")
     recs = list(io_mod.read_fasta(tmp_path / "refs.fasta"))
     assert [n for n, _ in recs] == names and all(set(s) <= set("ACGTN") and len(s) == 120 for _, s in recs)
+
+
+def test_rna2mt_io_loaded_from_env_dir(tmp_path, monkeypatch):
+    pkg = tmp_path / "rna2mt-src" / "rna2mt"
+    pkg.mkdir(parents=True)
+    (pkg / "_io.py").write_text("def read_fasta(path):\n    yield 'seq', 'ACGT'\n")
+    monkeypatch.setenv("RNA2MT_DIR", str(tmp_path / "rna2mt-src"))
+    io_mod = _load_rna2mt_io()
+    assert io_mod is not None and list(io_mod.read_fasta(tmp_path / "refs.fasta")) == [("seq", "ACGT")]
+    monkeypatch.setenv("RNA2MT_DIR", str(pkg / "_io.py"))       # direct file path also works
+    assert _load_rna2mt_io() is not None
+    monkeypatch.setenv("RNA2MT_DIR", str(tmp_path / "missing"))
+    assert _load_rna2mt_io() is None
+
+
+def test_rna2mt_lookup_skips_unreadable_path(tmp_path, monkeypatch):
+    locked = tmp_path / "locked"
+    monkeypatch.setenv("RNA2MT_DIR", str(locked))
+    real_exists = Path.exists
+
+    def exists(self):
+        if str(self).startswith(str(locked)) or str(self) == "/root/github/rna2mt/rna2mt/_io.py":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    assert _load_rna2mt_io() is None
+
+
+def test_refs_fasta_skips_when_rna2mt_unreadable(fake, tmp_path, monkeypatch):
+    locked = tmp_path / "locked"
+    monkeypatch.setenv("RNA2MT_DIR", str(locked))
+    real_exists = Path.exists
+
+    def exists(self):
+        if str(self).startswith(str(locked)) or str(self) == "/root/github/rna2mt/rna2mt/_io.py":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", exists)
+    with pytest.raises(pytest.skip.Exception):
+        test_refs_fasta_readable_by_rna2mt(fake, tmp_path)
 
 
 def test_round_robin_genera_mixes_genera():
