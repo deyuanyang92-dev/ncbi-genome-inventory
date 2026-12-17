@@ -1,4 +1,5 @@
 """Offline tests of the fixes for GitHub issues #1-#6 (GoaT failure, mito-RNA pairs, mito list, SRA 408, refs)."""
+import builtins
 import importlib.util
 import json
 import os
@@ -358,7 +359,7 @@ def _load_rna2mt_io():
     try:
         import rna2mt._io as io_mod  # type: ignore[import-not-found]
         return io_mod
-    except ImportError:
+    except (ImportError, OSError):
         return None
 
 
@@ -397,6 +398,19 @@ def test_rna2mt_lookup_skips_unreadable_path(tmp_path, monkeypatch):
         return real_exists(self)
 
     monkeypatch.setattr(Path, "exists", exists)
+    assert _load_rna2mt_io() is None
+
+
+def test_rna2mt_lookup_skips_unreadable_installed_package(monkeypatch):
+    monkeypatch.delenv("RNA2MT_DIR", raising=False)
+    real_import = builtins.__import__
+
+    def import_denied(name, *args, **kwargs):
+        if name == "rna2mt._io":
+            raise PermissionError(13, "Permission denied", "rna2mt/_io.py")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_denied)
     assert _load_rna2mt_io() is None
 
 
